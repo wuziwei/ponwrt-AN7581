@@ -34,7 +34,9 @@ concurrency:
 
 env:
   CCACHE_COMPILERCHECK: '%compiler% -dumpmachine; %compiler% -dumpversion'
-  CCACHE_MAXSIZE: 5G
+  CCACHE_MAXSIZE: 4G
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  BUILD_CACHE_PREFIX: ponwrt-build-zn504
 
 jobs:
   build:
@@ -43,10 +45,21 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: write
+      actions: write   # 供 cache-rollover 删除旧缓存
+
+    outputs:
+      cache_prefix: ${{ steps.cache-meta.outputs.prefix }}
+      cache_key: ${{ steps.cache-meta.outputs.key }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute build cache key
+        id: cache-meta
+        run: |
+          echo "prefix=${BUILD_CACHE_PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "key=${BUILD_CACHE_PREFIX}-${{ github.sha }}-${{ hashFiles('configs/*.config', 'feeds.conf.default') }}" >> "$GITHUB_OUTPUT"
 
       - name: Free build space
         run: |
@@ -75,14 +88,6 @@ jobs:
           done
           exit 1
 
-      - name: Cache downloads
-        uses: actions/cache@v4
-        with:
-          path: dl
-          key: ponwrt-dl-zn504-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
-          restore-keys: |
-            ponwrt-dl-zn504-
-
       - name: Update and install feeds
         run: |
           ./scripts/feeds update -a
@@ -92,15 +97,30 @@ jobs:
         run: |
           bash ./scripts/customize.sh
 
-      - name: Restore compiler ccache
+      - name: Restore Build Cache
+        id: cache-restore
         if: (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存'
         uses: actions/cache/restore@v4
         with:
-          path: .ccache
-          key: ponwrt-ccache-zn504-${{ hashFiles('configs/*.config') }}-${{ github.sha }}
+          path: |
+            .ccache
+            staging_dir/host*
+            staging_dir/tool*
+          key: ${{ steps.cache-meta.outputs.key }}
           restore-keys: |
-            ponwrt-ccache-zn504-${{ hashFiles('configs/*.config') }}-
-            ponwrt-ccache-zn504-
+            ${{ env.BUILD_CACHE_PREFIX }}-
+
+      - name: Prepare Restored Build Cache
+        if: (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存' && steps.cache-restore.outputs.cache-matched-key != ''
+        run: |
+          # 刷新 host/tool 工具链 stamp 时间戳，避免 make 把已编译工具判定为过期
+          find ./staging_dir -type d -name "stamp" -not -path "*target*" | while read -r DIR; do
+            find "$DIR" -type f -exec touch {} +
+          done
+          # tmp/.build 告知 OpenWrt 构建系统已完成过一轮构建
+          mkdir -p ./tmp
+          echo "1" > ./tmp/.build
+          echo "restored build cache: ${{ steps.cache-restore.outputs.cache-matched-key }}"
 
       - name: Configure for ZN504XG-D
         run: |
@@ -118,22 +138,32 @@ jobs:
       - name: Download package sources
         run: make download -j"$(nproc)"
 
+      - name: Clear ccache for full recompile
+        if: github.event.inputs.cache_mode == '重新编译'
+        run: |
+          # 保留已恢复的 host/tool 工具链，仅清空 .ccache 强制重编所有 .o
+          [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -C || true
+          echo "ccache cleared: toolchain cache kept, object cache dropped"
+
       - name: Compile firmware
         run: |
-          [ -x staging_dir/host/bin/ccache ] && CCACHE_DIR=$PWD/.ccache staging_dir/host/bin/ccache -z || true
+          [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -z || true
           make -j"$(nproc)" || make -j1 V=s
 
-      - name: Save compiler ccache
-        if: always() && ((github.event.inputs.cache_mode || '使用缓存') != '不使用缓存')
+      - name: Save Build Cache
+        if: success() && (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存' && steps.cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: .ccache
-          key: ponwrt-ccache-zn504-${{ hashFiles('configs/*.config') }}-${{ github.sha }}
+          path: |
+            .ccache
+            staging_dir/host*
+            staging_dir/tool*
+          key: ${{ steps.cache-meta.outputs.key }}
 
       - name: Show compiler cache statistics
-        if: always() && ((github.event.inputs.cache_mode || '使用缓存') != '不使用缓存')
+        if: always() && (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存'
         run: |
-          [ -x staging_dir/host/bin/ccache ] && CCACHE_DIR=$PWD/.ccache staging_dir/host/bin/ccache -s || true
+          [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -s || true
 
       - name: Organize output files
         run: |
@@ -195,3 +225,47 @@ jobs:
           prerelease: false
           body_path: release_notes.md
           files: output/*
+
+  cache-rollover:
+    name: Roll build cache generations
+    needs: build
+    if: always() && needs.build.result == 'success' && (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    concurrency:
+      group: ponwrt-cache-rollover-${{ github.ref }}-${{ needs.build.outputs.cache_prefix }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Roll build cache
+        env:
+          BUILD_CACHE_PREFIX: ${{ needs.build.outputs.cache_prefix }}
+          BUILD_CACHE_KEY: ${{ needs.build.outputs.cache_key }}
+        run: |
+          set -euo pipefail
+
+          # 仅当本次缓存已成功写入时才轮转，避免旧缓存已删而新缓存未存
+          CURRENT=$(gh cache list --repo "$GH_REPO" --key "$BUILD_CACHE_KEY" \
+            --ref "$GITHUB_REF" --limit 100 --json key --jq '.[].key')
+
+          if ! grep -qxF "$BUILD_CACHE_KEY" <<< "$CURRENT"; then
+            echo "skip cache rollover: current cache is not available yet"
+            exit 0
+          fi
+
+          # 删除同前缀下的旧世代缓存，只保留当前 key
+          gh cache list --repo "$GH_REPO" --key "$BUILD_CACHE_PREFIX-" \
+            --ref "$GITHUB_REF" --limit 100 --json id,key \
+            --jq '.[] | [.id, .key] | @tsv' |
+            while IFS=$'\t' read -r CACHE_ID CACHE_KEY; do
+              [ -n "$CACHE_ID" ] || continue
+              [ "$CACHE_KEY" = "$BUILD_CACHE_KEY" ] && continue
+              gh cache delete "$CACHE_ID" --repo "$GH_REPO" ||
+                echo "warning: failed to delete cache $CACHE_ID ($CACHE_KEY)"
+            done
+
+          echo "cache rollover done, kept: $BUILD_CACHE_KEY"
