@@ -1,0 +1,139 @@
+From: PonWrt Maintainer <dev@ponwrt.local>
+Subject: [PATCH] mt76: mt7915: enable dual-PCIe HIF2 alongside TX-only WED and 98K NPU
+
+On dual-PCIe MT7916D boards (such as AN7581 FiberHome HG5585F), WED v1 only
+provides TX offload while RX is handled by the 98K Airoha NPU. Previously
+mt7915_pci_probe() skipped mt7915_pci_init_hif2() whenever WED was active,
+leaving the secondary PCIe function (0x790a) unused and forcing both 2.4GHz
+(band 0) and 5GHz (band 1) RX rings onto the primary PCIe lane.
+
+Wire dual-PCIe HIF2 cleanly for TX-only WED + 98K NPU (switchable via
+module parameter wed_hif2_enable=1/0 for safe A/B testing and rollback):
+1. Initialize hif2 in mt7915_pci_probe() when WED lacks RX capability and
+   wed_hif2_enable is set (single-PCIe boards still get hif2 == NULL).
+2. Point wed->wlan.rx_tbit[0] at wed->wlan.txfree_tbit on TX-only WED so
+   band 0 data RX interrupts are not unmasked on WED.
+3. Preserve MT_WFDMA_HOST_CONFIG_PDMA_BAND alongside MT_WFDMA_HOST_CONFIG_WED
+   in both mt7915_dma_init() and mt7915_dma_reset() (L2 SER recovery).
+4. Use vendor dual-PCIe mailbox port type 2/3 on 98K NPU when dev->hif2 is
+   active and pass pci_resource_start(hif2_pdev, 0) + regs (0x201d8550) for
+   band 1 WLAN_FUNC_SET_WAIT_PCIE_ADDR.
+
+---
+diff --git a/mt7915/dma.c b/mt7915/dma.c
+index de3c89e..72389ea 100644
+--- a/mt7915/dma.c
++++ b/mt7915/dma.c
+@@ -465,7 +465,8 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 			u8 wed_control_rx1 = is_mt7915(mdev) ? 1 : 2;
+ 
+ 			mt76_set(dev, MT_WFDMA_HOST_CONFIG,
+-				 MT_WFDMA_HOST_CONFIG_WED);
++				 MT_WFDMA_HOST_CONFIG_WED |
++				 (dev->hif2 ? MT_WFDMA_HOST_CONFIG_PDMA_BAND : 0));
+ 			mt76_wr(dev, MT_WFDMA_WED_RING_CONTROL,
+ 				FIELD_PREP(MT_WFDMA_WED_RING_CONTROL_TX0, 18) |
+ 				FIELD_PREP(MT_WFDMA_WED_RING_CONTROL_TX1, 19) |
+@@ -682,7 +683,8 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
+ 		u8 wed_control_rx1 = is_mt7915(&dev->mt76) ? 1 : 2;
+ 
+ 		mt76_set(dev, MT_WFDMA_HOST_CONFIG,
+-			 MT_WFDMA_HOST_CONFIG_WED);
++			 MT_WFDMA_HOST_CONFIG_WED |
++			 (dev->hif2 ? MT_WFDMA_HOST_CONFIG_PDMA_BAND : 0));
+ 		mt76_wr(dev, MT_WFDMA_WED_RING_CONTROL,
+ 			FIELD_PREP(MT_WFDMA_WED_RING_CONTROL_TX0, 18) |
+ 			FIELD_PREP(MT_WFDMA_WED_RING_CONTROL_TX1, 19) |
+diff --git a/mt7915/mmio.c b/mt7915/mmio.c
+index 508df9e..538b27e 100644
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -724,6 +724,9 @@ int mt7915_mmio_wed_init(struct mt7915_dev *dev, void *pdev_ptr,
+ 	if (mtk_wed_device_attach(wed))
+ 		return 0;
+ 
++	if (!mtk_wed_get_rx_capa(wed))
++		wed->wlan.rx_tbit[0] = wed->wlan.txfree_tbit;
++
+ 	*irq = wed->irq;
+ 	dev->mt76.dma_dev = wed->dev;
+ 
+diff --git a/mt7915/npu.c b/mt7915/npu.c
+index d38c04e..c02b931 100644
+--- a/mt7915/npu.c
++++ b/mt7915/npu.c
+@@ -477,8 +477,10 @@ int mt7915_npu_init(struct mt7915_dev *dev)
+ 		err = -ENOMEM;
+ 		goto put_npu;
+ 	}
+-	/* The vendor mailbox uses P0 = 0 and P1 = 1. */
++	/* The vendor mailbox uses P0 = 0 and P1 = 1, and 2/3 on dual-PCIe 98K. */
+ 	priv->port = res.start == 0x1fa92000 || res.start == 0x1fc20000;
++	if (is_98k && dev->hif2)
++		priv->port = priv->port ? 3 : 2;
+ 	priv->model = model;
+ 	dev_info(device, "npu: host bridge %pR port %u model %d\n",
+ 		 &res, priv->port, model);
+@@ -697,11 +699,17 @@ int mt7915_npu_rx_ring(struct mt7915_dev *dev, enum mt76_rxq_id qid,
+ 	struct mt7915_npu_queue *q;
+ 	unsigned int band = qid == MT_RXQ_BAND1;
+ 	struct pci_dev *pdev = to_pci_dev(dev->mt76.dev);
+-	phys_addr_t base = pci_resource_start(pdev, 0);
++	phys_addr_t pcie_addr = pci_resource_start(pdev, 0) + regs;
+ 	u32 desc;
+ 	int err;
+ 
+-	if (upper_32_bits(base + regs))
++	if (mt7915_npu_is_98k(dev) && band == 1 && dev->hif2) {
++		struct pci_dev *hif2_pdev = to_pci_dev(dev->hif2->dev);
++
++		pcie_addr = pci_resource_start(hif2_pdev, 0) + regs;
++	}
++
++	if (upper_32_bits(pcie_addr))
+ 		return -EOVERFLOW;
+ 	q = &dev->npu->q[band];
+ 	if (!(dev->npu->band_mask & BIT(band)))
+@@ -709,7 +717,7 @@ int mt7915_npu_rx_ring(struct mt7915_dev *dev, enum mt76_rxq_id qid,
+ 	q->radio_regs = regs;
+ 	q->radio_count = count;
+ 	err = mt7915_npu_send(dev, band, WLAN_FUNC_SET_WAIT_PCIE_ADDR,
+-			      lower_32_bits(base + regs), GFP_KERNEL);
++			      lower_32_bits(pcie_addr), GFP_KERNEL);
+ 	if (err)
+ 		return err;
+ 	err = mt7915_npu_send(dev, band, WLAN_FUNC_SET_WAIT_DESC, count, GFP_KERNEL);
+@@ -730,7 +738,7 @@ int mt7915_npu_rx_ring(struct mt7915_dev *dev, enum mt76_rxq_id qid,
+ 	mt76_wr(dev, regs + 0xc, 0);
+ 	dev_info(dev->mt76.dev,
+ 		 "NPU band%u RX ring programmed (reg=0x%08x, rxd=0x%08x, ndesc=%u)\n",
+-		 band, lower_32_bits(base + regs), desc, count);
++		 band, lower_32_bits(pcie_addr), desc, count);
+ 	return 0;
+ }
+ 
+diff --git a/mt7915/pci.c b/mt7915/pci.c
+index 3741160..5cdf1cc 100644
+--- a/mt7915/pci.c
++++ b/mt7915/pci.c
+@@ -16,6 +16,11 @@ static LIST_HEAD(hif_list);
+ static DEFINE_SPINLOCK(hif_lock);
+ static u32 hif_idx;
+ 
++static bool wed_hif2_enable = true;
++module_param(wed_hif2_enable, bool, 0444);
++MODULE_PARM_DESC(wed_hif2_enable,
++		 "Enable dual-PCIe HIF2 alongside TX-only WED (default: 1)");
++
+ static const struct pci_device_id mt7915_pci_device_table[] = {
+ 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7915) },
+ 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7906) },
+@@ -150,6 +155,8 @@ static int mt7915_pci_probe(struct pci_dev *pdev,
+ 		}
+ 
+ 		irq = pdev->irq;
++	} else if (wed_hif2_enable && !mtk_wed_get_rx_capa(&mdev->mmio.wed)) {
++		hif2 = mt7915_pci_init_hif2(pdev);
+ 	}
+ 
+ 	ret = devm_request_irq(mdev->dev, irq, mt7915_irq_handler,
