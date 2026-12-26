@@ -46,8 +46,28 @@ case "$DISTRIB_TARGET" in
 	fi
 	;;
 *)
-	[ ! -e "$THERMAL_PATH/thermal_zone0/temp" ] || \
+	cpu_max=""
+	for z in "$THERMAL_PATH"/thermal_zone*; do
+		[ -r "$z/temp" ] || continue
+		ztype="$(cat "$z/type" 2>/dev/null)"
+		case "$ztype" in
+			*[Cc][Pp][Uu]*)
+				zt="$(cat "$z/temp" 2>/dev/null)"
+				case "$zt" in
+					''|*[!0-9-]*) continue ;;
+				esac
+				[ "$zt" -gt 0 ] 2>/dev/null || continue
+				if [ -z "$cpu_max" ] || [ "$zt" -gt "$cpu_max" ]; then
+					cpu_max="$zt"
+				fi
+				;;
+		esac
+	done
+	if [ -n "$cpu_max" ]; then
+		cpu_temp="$(awk -v v="$cpu_max" 'BEGIN { printf("%.1f°C", v / 1000) }')"
+	elif [ -e "$THERMAL_PATH/thermal_zone0/temp" ]; then
 		cpu_temp="$(awk '{printf("%.1f°C", $0 / 1000)}' "$THERMAL_PATH/thermal_zone0/temp")"
+	fi
 	;;
 esac
 

@@ -35,9 +35,28 @@ jf() {
 	printf '%s' "$PON_JSON" | /usr/bin/jsonfilter -q -e "$1" 2>/dev/null
 }
 
-# CPU 温度
+# CPU 温度（取所有 cpu* 热区最高温，与 Maofan 仪表盘保持一致；无匹配时回退 thermal_zone0）
 cpu_temp=""
-if [ -r "$THERMAL_PATH/thermal_zone0/temp" ]; then
+cpu_max=""
+for z in "$THERMAL_PATH"/thermal_zone*; do
+	[ -r "$z/temp" ] || continue
+	ztype="$(cat "$z/type" 2>/dev/null)"
+	case "$ztype" in
+		*[Cc][Pp][Uu]*)
+			zt="$(cat "$z/temp" 2>/dev/null)"
+			case "$zt" in
+				''|*[!0-9-]*) continue ;;
+			esac
+			[ "$zt" -gt 0 ] 2>/dev/null || continue
+			if [ -z "$cpu_max" ] || [ "$zt" -gt "$cpu_max" ]; then
+				cpu_max="$zt"
+			fi
+			;;
+	esac
+done
+if [ -n "$cpu_max" ]; then
+	cpu_temp="$(awk -v v="$cpu_max" 'BEGIN { printf("%.1f°C", v / 1000) }' 2>/dev/null)"
+elif [ -r "$THERMAL_PATH/thermal_zone0/temp" ]; then
 	cpu_temp="$(fmt_c "$THERMAL_PATH/thermal_zone0/temp")"
 fi
 
