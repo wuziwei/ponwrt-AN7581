@@ -207,7 +207,7 @@ jobs:
             CMP_JSON=$(mktemp)
             if gh api "repos/${GH_REPO}/compare/${PREV_TAG}...${CUR_SHA}" > "$CMP_JSON" 2>/dev/null; then
               python3 - "$PREV_TAG" "$CUR_SHA" "$GH_REPO" "$TAG" "$CMP_JSON" > release_notes.md << 'PYEOF'
-          import json, sys
+          import json, re, sys
 
           prev_tag, cur_sha, repo, new_tag, path = sys.argv[1:6]
           with open(path, "r", encoding="utf-8") as f:
@@ -226,10 +226,11 @@ jobs:
           for c in commits:
               msg = (c.get("commit") or {}).get("message") or ""
               lines_msg = msg.splitlines()
-              title = lines_msg[0].strip() if lines_msg else ""
+              raw_title = lines_msg[0].strip() if lines_msg else ""
+              title = re.sub(r"\s*\[(?:skip ci|ci skip)\]\s*", " ", raw_title, flags=re.I).strip()
               body = "\n".join(lines_msg[1:]).strip() if len(lines_msg) > 1 else ""
               sha = (c.get("sha") or "")[:7]
-              if not title or "[skip ci]" in title:
+              if not title:
                   continue
               visible.append(f"- `{sha}` {title}")
               if body:
