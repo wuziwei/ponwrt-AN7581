@@ -1,0 +1,2874 @@
+From: OpenONU <277578732+OpenONU@users.noreply.github.com>
+Subject: [PATCH] airoha-pond: port ME 332 enhanced security, ANI-G/ONU-G Test, ONU-G Reboot, and Huawei/ZTE OLT compat
+
+Port OpenONU commits cea63ed and 99a60f0 for airoha-pond:
+- Full ME 332 Enhanced Security Control with UCI omci_psk (sn/zero/zero_oem/32-hex)
+  and enhanced_security_crypto (auto/cmac/hmac/zte17)
+- ANI-G / ONU-G Test handling including Huawei MA5800T G.988 A.3.18 (payload[2]=0x07)
+- ONU-G Reboot support and ZTE Combo OLT Vendor ME 247 singleton
+- Optional log_omci_hex (1/all) debugging support
+
+diff --git a/airoha-pon-daemons/src/src/omci/config.rs b/airoha-pon-daemons/src/src/omci/config.rs
+index 8f56711..c483125 100644
+--- a/airoha-pon-daemons/src/src/omci/config.rs
++++ b/airoha-pon-daemons/src/src/omci/config.rs
+@@ -2,11 +2,73 @@
+ 
+ use crate::config::Section;
+ 
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum EnhancedSecurityPskMode {
++    /// Default ITU/operator derivation: 8-byte serial duplicated to 16 bytes (SN || SN).
++    Serial,
++    /// All-zero 16-byte PSK with real CMAC/HMAC authentication result.
++    Zero,
++    /// Realtek/OEM zero-PSK layout: 48-byte (3-row) ONU challenge and 16 zero bytes in Attr 6.
++    ZeroOem,
++    /// Explicit 16-byte pre-shared key from UCI (32 hex digits).
++    Custom([u8; 16]),
++}
++
++impl EnhancedSecurityPskMode {
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Serial => "sn",
++            Self::Zero => "zero",
++            Self::ZeroOem => "zero_oem",
++            Self::Custom(_) => "custom",
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum EnhancedSecurityCryptoMode {
++    Auto,
++    AesCmac128,
++    HmacSha256,
++    Zte17,
++}
++
++impl EnhancedSecurityCryptoMode {
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Auto => "auto",
++            Self::AesCmac128 => "cmac",
++            Self::HmacSha256 => "hmac",
++            Self::Zte17 => "zte17",
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum OmciHexLogMode {
++    Off,
++    Focused,
++    All,
++}
++
++impl OmciHexLogMode {
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Off => "off",
++            Self::Focused => "focused",
++            Self::All => "all",
++        }
++    }
++}
++
+ #[derive(Clone, Debug)]
+ pub struct IdentityConfig {
+     pub omcc_version: u8,
+     pub alcl_hgu: bool,
+     pub disable_enhanced_security: bool,
++    pub omci_psk: EnhancedSecurityPskMode,
++    pub enhanced_security_crypto: EnhancedSecurityCryptoMode,
++    pub log_omci_hex: OmciHexLogMode,
+     /// Seconds a data path may wait for PLOAM Alloc-IDs before it is reported as failed; 0 never fails.
+     pub alloc_id_timeout: u32,
+     pub vendor_id: Vec<u8>,
+@@ -25,6 +87,9 @@ impl Default for IdentityConfig {
+             omcc_version: 0xb0,
+             alcl_hgu: false,
+             disable_enhanced_security: false,
++            omci_psk: EnhancedSecurityPskMode::Serial,
++            enhanced_security_crypto: EnhancedSecurityCryptoMode::Auto,
++            log_omci_hex: OmciHexLogMode::Off,
+             alloc_id_timeout: 30,
+             vendor_id: b"OWRT".to_vec(),
+             equipment_id: b"AN7581-XG-PON-ONU".to_vec(),
+@@ -38,23 +103,126 @@ impl Default for IdentityConfig {
+     }
+ }
+ 
++fn parse_omci_psk(raw: &str) -> Option<EnhancedSecurityPskMode> {
++    let text = raw.trim();
++    if text.is_empty() {
++        return None;
++    }
++    if text.eq_ignore_ascii_case("sn") || text.eq_ignore_ascii_case("serial") {
++        return Some(EnhancedSecurityPskMode::Serial);
++    }
++    if text.eq_ignore_ascii_case("zero") || text == "0" {
++        return Some(EnhancedSecurityPskMode::Zero);
++    }
++    if text.eq_ignore_ascii_case("zero_oem")
++        || text.eq_ignore_ascii_case("zero-oem")
++        || text.eq_ignore_ascii_case("oem")
++    {
++        return Some(EnhancedSecurityPskMode::ZeroOem);
++    }
++    let hex = text
++        .strip_prefix("hex:")
++        .or_else(|| text.strip_prefix("0x"))
++        .or_else(|| text.strip_prefix("0X"))
++        .unwrap_or(text);
++    if hex.len() == 32 {
++        if let Ok(bytes) = decode_hex(hex) {
++            if let Ok(key) = <[u8; 16]>::try_from(bytes.as_slice()) {
++                return Some(EnhancedSecurityPskMode::Custom(key));
++            }
++        }
++    }
++    None
++}
++
++fn parse_enhanced_security_crypto(raw: &str) -> Option<EnhancedSecurityCryptoMode> {
++    let text = raw.trim();
++    if text.is_empty() {
++        return None;
++    }
++    if text.eq_ignore_ascii_case("auto") {
++        return Some(EnhancedSecurityCryptoMode::Auto);
++    }
++    if text.eq_ignore_ascii_case("cmac")
++        || text.eq_ignore_ascii_case("aes_cmac")
++        || text.eq_ignore_ascii_case("aes_cmac_128")
++        || text.eq_ignore_ascii_case("itu16")
++    {
++        return Some(EnhancedSecurityCryptoMode::AesCmac128);
++    }
++    if text.eq_ignore_ascii_case("hmac")
++        || text.eq_ignore_ascii_case("hmac_sha256")
++        || text.eq_ignore_ascii_case("sha256")
++    {
++        return Some(EnhancedSecurityCryptoMode::HmacSha256);
++    }
++    if text.eq_ignore_ascii_case("zte17") {
++        return Some(EnhancedSecurityCryptoMode::Zte17);
++    }
++    None
++}
++
++fn parse_omcc_version(raw: &str) -> Option<u8> {
++    let text = raw.trim();
++    if text.is_empty() {
++        return None;
++    }
++    let parsed = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
++        u8::from_str_radix(hex, 16).ok()?
++    } else {
++        text.parse::<u8>().ok()?
++    };
++    (parsed != 0).then_some(parsed)
++}
++
+ impl IdentityConfig {
+     pub fn from_section(section: &Section) -> Self {
+         let mut config = Self::default();
+-        config.omcc_version = match section.option("omcc_version") {
+-            Some("0x86") => 0x86,
+-            Some("0xa0") => 0xa0,
+-            Some("0xa1") => 0xa1,
+-            Some("0xa2") => 0xa2,
+-            Some("0xa3") => 0xa3,
+-            Some("0xb0") => 0xb0,
+-            Some("0xb1") => 0xb1,
+-            Some("0xb2") => 0xb2,
+-            Some("0xb3") => 0xb3,
+-            _ => 0xb0,
+-        };
++        if let Some(value) = section
++            .option("omcc_version")
++            .filter(|value| !value.trim().is_empty())
++        {
++            match parse_omcc_version(value) {
++                Some(version) => config.omcc_version = version,
++                None => println!(
++                    "Invalid OMCI omcc_version {value:?}; using 0x{:02x}",
++                    config.omcc_version
++                ),
++            }
++        }
+         config.alcl_hgu = section.option("alcl_hgu") == Some("1");
+         config.disable_enhanced_security = section.option("disable_enhanced_security") == Some("1");
++        if let Some(value) = section
++            .option("omci_psk")
++            .filter(|value| !value.trim().is_empty())
++        {
++            match parse_omci_psk(value) {
++                Some(mode) => config.omci_psk = mode,
++                None => println!(
++                    "Invalid OMCI omci_psk {value:?}; using {}",
++                    config.omci_psk.label()
++                ),
++            }
++        }
++        if let Some(value) = section
++            .option("enhanced_security_crypto")
++            .filter(|value| !value.trim().is_empty())
++        {
++            match parse_enhanced_security_crypto(value) {
++                Some(mode) => config.enhanced_security_crypto = mode,
++                None => println!(
++                    "Invalid OMCI enhanced_security_crypto {value:?}; using {}",
++                    config.enhanced_security_crypto.label()
++                ),
++            }
++        }
++        config.log_omci_hex = match section.option("log_omci_hex").map(str::trim) {
++            Some(v) if v.eq_ignore_ascii_case("all") || v == "2" => OmciHexLogMode::All,
++            Some(v) if v == "1" || v.eq_ignore_ascii_case("focused") || v.eq_ignore_ascii_case("true") => {
++                OmciHexLogMode::Focused
++            }
++            _ => OmciHexLogMode::Off,
++        };
+         if let Some(value) = section
+             .option("alloc_id_timeout")
+             .filter(|value| !value.is_empty())
+diff --git a/airoha-pon-daemons/src/src/omci/mib.rs b/airoha-pon-daemons/src/src/omci/mib.rs
+index 5e1556f..1cb5f49 100644
+--- a/airoha-pon-daemons/src/src/omci/mib.rs
++++ b/airoha-pon-daemons/src/src/omci/mib.rs
+@@ -2,21 +2,23 @@
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+-use super::config::{fixed_width, IdentityConfig};
++use super::config::{
++    fixed_width, EnhancedSecurityCryptoMode, EnhancedSecurityPskMode, IdentityConfig,
++};
+ use super::protocol::{
+-    attribute_bit, Request, Response, ACTION_CREATE, ACTION_DELETE, ACTION_GET,
++    attribute_bit, Encoding, Request, Response, ACTION_CREATE, ACTION_DELETE, ACTION_GET,
+     ACTION_GET_ALL_ALARMS, ACTION_GET_ALL_ALARMS_NEXT, ACTION_GET_CURRENT_DATA, ACTION_GET_NEXT,
+-    ACTION_MIB_RESET, ACTION_MIB_UPLOAD, ACTION_MIB_UPLOAD_NEXT, ACTION_SET, ACTION_SET_TABLE,
+-    ACTION_SYNCHRONIZE_TIME, RESULT_ATTRIBUTE_FAILED, RESULT_COMMAND_NOT_SUPPORTED,
+-    RESULT_INSTANCE_EXISTS, RESULT_PARAMETER_ERROR, RESULT_SUCCESS, RESULT_UNKNOWN_INSTANCE,
+-    RESULT_UNKNOWN_ME,
++    ACTION_MIB_RESET, ACTION_MIB_UPLOAD, ACTION_MIB_UPLOAD_NEXT, ACTION_REBOOT, ACTION_SET,
++    ACTION_SET_TABLE, ACTION_SYNCHRONIZE_TIME, ACTION_TEST, RESULT_ATTRIBUTE_FAILED,
++    RESULT_COMMAND_NOT_SUPPORTED, RESULT_INSTANCE_EXISTS, RESULT_PARAMETER_ERROR, RESULT_SUCCESS,
++    RESULT_UNKNOWN_INSTANCE, RESULT_UNKNOWN_ME,
+ };
+ use super::provisioning::{
+     DataPathAttribute, DataPathCandidate, DataPathEntity, DataPathGraph, DataPathTableRow,
+     ProvisioningSnapshot, DATA_PATH_VLAN_ANY,
+ };
+ use super::schema::{self, AttributeAccess, AttributeKind, CreateSource, ManagedEntityOrigin};
+-use super::security;
++use super::security::{self, ChallengeRowMode, EnhancedCrypto};
+ 
+ #[allow(unused_imports)]
+ pub use super::schema::{
+@@ -59,6 +61,15 @@ pub struct AttributeValueChange {
+     pub value: Vec<u8>,
+ }
+ 
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub struct TestResultNotification {
++    pub encoding: Encoding,
++    pub tci: u16,
++    pub class_id: u16,
++    pub entity_id: u16,
++    pub body: Vec<u8>,
++}
++
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ struct Attribute {
+     value: Vec<u8>,
+@@ -207,6 +218,7 @@ fn omci_capability_entity(enhanced_security: bool) -> ManagedEntity {
+      */
+     for definition in schema::MANAGED_ENTITIES.iter().filter(|definition| {
+         (enhanced_security || definition.class_id != CLASS_ENHANCED_SECURITY_CONTROL)
++            && definition.class_id != CLASS_VENDOR_247
+             && definition.class_id != CLASS_VENDOR_350
+             && definition.class_id != CLASS_VENDOR_351
+             && definition.class_id != CLASS_VENDOR_373
+@@ -238,8 +250,14 @@ pub struct Mib {
+     upload_snapshot: Vec<UploadRecord>,
+     onu_serial: [u8; 8],
+     pending_master_session_key: Option<[u8; 16]>,
++    pending_olt_reboot: bool,
+     attribute_value_changes: Vec<AttributeValueChange>,
++    test_results: Vec<TestResultNotification>,
+     enhanced_security: bool,
++    esc_psk_mode: EnhancedSecurityPskMode,
++    esc_crypto_override: EnhancedSecurityCryptoMode,
++    esc_active_mode: ChallengeRowMode,
++    esc_active_crypto: EnhancedCrypto,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -274,8 +292,14 @@ impl Mib {
+             upload_snapshot: Vec::new(),
+             onu_serial,
+             pending_master_session_key: None,
++            pending_olt_reboot: false,
+             attribute_value_changes: Vec::new(),
++            test_results: Vec::new(),
+             enhanced_security: !identity.disable_enhanced_security,
++            esc_psk_mode: identity.omci_psk,
++            esc_crypto_override: identity.enhanced_security_crypto,
++            esc_active_mode: ChallengeRowMode::Itu16,
++            esc_active_crypto: EnhancedCrypto::AesCmac128,
+         };
+ 
+         let onu_data = ManagedEntity::default().read_write(1, vec![0]);
+@@ -402,6 +426,12 @@ impl Mib {
+             .read_write(4, vec![0]);
+         mib.insert(CLASS_CTC_LOID_AUTH, 0, ctc_auth);
+ 
++        mib.insert(
++            CLASS_VENDOR_247,
++            0,
++            entity_from_definition(CLASS_VENDOR_247, None)
++                .expect("Vendor class 247 schema is registered"),
++        );
+         mib.insert(
+             CLASS_VENDOR_350,
+             0,
+@@ -416,7 +446,11 @@ impl Mib {
+         );
+ 
+         if !identity.disable_enhanced_security {
+-            /* Class 332 negotiates cryptographic capabilities and key length for each O5 epoch. */
++            /*
++             * Class 332 negotiates cryptographic capabilities and key length for each O5 epoch.
++             * ITU-T G.988 §9.13.11 initializes Attr 9 (auth state) to 1 and Attr 10 (MSK name)
++             * to all-0xff until mutual authentication succeeds.
++             */
+             mib.insert(
+                 CLASS_ENHANCED_SECURITY_CONTROL,
+                 0,
+@@ -424,13 +458,13 @@ impl Mib {
+                     .read_write(1, vec![0; 16])
+                     .table(2, 17)
+                     .read_write(3, vec![0])
+-                    .read_only(4, vec![1])
++                    .read_only(4, vec![EnhancedCrypto::AesCmac128 as u8])
+                     .read_only_table(5, 16)
+                     .read_only_table(6, 16)
+                     .table(7, 17)
+                     .read_write(8, vec![0])
+-                    .read_only(9, vec![0])
+-                    .read_only(10, vec![0; 16])
++                    .read_only(9, vec![1])
++                    .read_only(10, vec![0xff; 16])
+                     .table(11, 18)
+                     .read_only(12, 128u16.to_be_bytes().to_vec()),
+             );
+@@ -510,6 +544,37 @@ impl Mib {
+         );
+ 
+         let mut ani_g = entity_from_definition(CLASS_ANI_G, None).expect("ANI-G schema is registered");
++        ani_g.attributes.get_mut(&6).expect("ANI-G SF threshold").value = vec![5];
++        ani_g.attributes.get_mut(&7).expect("ANI-G SD threshold").value = vec![9];
++        ani_g.attributes.get_mut(&10).expect("ANI-G RX power").value =
++            (-9000i16).to_be_bytes().to_vec();
++        ani_g
++            .attributes
++            .get_mut(&11)
++            .expect("ANI-G lower RX threshold")
++            .value = vec![0xff];
++        ani_g
++            .attributes
++            .get_mut(&12)
++            .expect("ANI-G upper RX threshold")
++            .value = vec![0xff];
++        ani_g
++            .attributes
++            .get_mut(&13)
++            .expect("ANI-G ONU response time")
++            .value = 35000u16.to_be_bytes().to_vec();
++        ani_g.attributes.get_mut(&14).expect("ANI-G TX power").value =
++            1250i16.to_be_bytes().to_vec();
++        ani_g
++            .attributes
++            .get_mut(&15)
++            .expect("ANI-G lower TX threshold")
++            .value = vec![0x81];
++        ani_g
++            .attributes
++            .get_mut(&16)
++            .expect("ANI-G upper TX threshold")
++            .value = vec![0x81];
+         ani_g.attributes.get_mut(&2).expect("ANI-G T-CONT count").value =
+             TCONT_COUNT.to_be_bytes().to_vec();
+         ani_g.attributes.get_mut(&3).expect("ANI-G GEM block length").value =
+@@ -578,7 +643,9 @@ impl Mib {
+             ACTION_MIB_UPLOAD => self.handle_mib_upload(request),
+             ACTION_MIB_UPLOAD_NEXT => self.handle_mib_upload_next(request),
+             ACTION_MIB_RESET => self.handle_mib_reset(request),
++            ACTION_TEST => self.handle_test(request),
+             ACTION_SYNCHRONIZE_TIME => self.handle_synchronize_time(request),
++            ACTION_REBOOT => self.handle_reboot(request),
+             _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
+         }
+     }
+@@ -663,6 +730,9 @@ impl Mib {
+             return Response::new(request, RESULT_PARAMETER_ERROR);
+         }
+ 
++        if request.content.len() < 2 {
++            return Response::new(request, RESULT_PARAMETER_ERROR);
++        }
+         let sequence = u16::from_be_bytes([request.content[0], request.content[1]]) as usize;
+         let capacity = request.get_next_value_capacity();
+         let start = sequence * capacity;
+@@ -775,7 +845,7 @@ impl Mib {
+                 return Response::new(request, RESULT_ATTRIBUTE_FAILED);
+             };
+             if attribute.table_row_len.is_some() {
+-                if request.attribute_mask.count_ones() != 1 {
++                if table.is_some() || values.len() + 4 > request.get_value_capacity() {
+                     return Response::new(request, RESULT_PARAMETER_ERROR);
+                 }
+                 let bytes = attribute
+@@ -839,9 +909,6 @@ impl Mib {
+                 return Response::new(request, RESULT_ATTRIBUTE_FAILED);
+             }
+             let length = attribute.table_row_len.unwrap_or(attribute.value.len());
+-            if attribute.table_row_len.is_some() && request.attribute_mask.count_ones() != 1 {
+-                return Response::new(request, RESULT_PARAMETER_ERROR);
+-            }
+             let end = cursor + length;
+             if end > request.content.len() {
+                 return Response::new(request, RESULT_PARAMETER_ERROR);
+@@ -933,10 +1000,9 @@ impl Mib {
+                 }
+                 (3 | 8, false) if value[0] <= 1 => {
+                     let attribute = entity.attributes.get_mut(index).ok_or(())?;
+-                    let rising_edge = attribute.value[0] == 0 && value[0] == 1;
+                     attribute.value[0] = value[0];
+-                    run_step1 |= *index == 3 && rising_edge;
+-                    run_step2 |= *index == 8 && rising_edge;
++                    run_step1 |= *index == 3 && value[0] == 1;
++                    run_step2 |= *index == 8 && value[0] == 1;
+                 }
+                 _ => return Err(()),
+             }
+@@ -951,18 +1017,121 @@ impl Mib {
+         Ok(())
+     }
+ 
++    fn olt_vendor_id(&self) -> String {
++        self.entities
++            .get(&(CLASS_OLT_G, 0))
++            .and_then(|entity| entity.attributes.get(&1))
++            .map(|attribute| omci_text(&attribute.value))
++            .unwrap_or_default()
++    }
++
++    fn enhanced_security_raw_rows(&self, attribute_index: u8) -> Result<Vec<Vec<u8>>, ()> {
++        let attribute = self
++            .entities
++            .get(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
++            .and_then(|entity| entity.attributes.get(&attribute_index))
++            .ok_or(())?;
++        if attribute.table_rows.is_empty() {
++            return Err(());
++        }
++        Ok(attribute.table_rows.values().cloned().collect())
++    }
++
+     fn enhanced_security_step1(&mut self) -> Result<(), ()> {
+-        let olt_challenges = self.enhanced_security_challenges(2, true)?;
+-        let mut onu_challenges = Vec::with_capacity(olt_challenges.len());
++        let Ok(olt_rows) = self.enhanced_security_raw_rows(2) else {
++            self.set_enhanced_authentication_state(5);
++            return Ok(());
++        };
++        if olt_rows.iter().any(|row| row.len() != 17) {
++            self.set_enhanced_authentication_state(5);
++            return Ok(());
++        }
++
++        let attr1 = self
++            .entities
++            .get(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
++            .and_then(|entity| entity.attributes.get(&1))
++            .map(|attribute| attribute.value.clone())
++            .unwrap_or_default();
++        let attr1_cap = security::parse_olt_crypto_caps(&attr1);
++        let olt_vendor = self.olt_vendor_id();
++        let (mode, crypto) = match self.esc_crypto_override {
++            EnhancedSecurityCryptoMode::Auto => {
++                security::select_crypto_and_mode(&attr1, &olt_vendor)
++            }
++            EnhancedSecurityCryptoMode::AesCmac128 => {
++                (ChallengeRowMode::Itu16, EnhancedCrypto::AesCmac128)
++            }
++            EnhancedSecurityCryptoMode::HmacSha256 => {
++                (ChallengeRowMode::Itu16, EnhancedCrypto::HmacSha256)
++            }
++            EnhancedSecurityCryptoMode::Zte17 => {
++                (ChallengeRowMode::Zte17, EnhancedCrypto::AesCmac128)
++            }
++        };
+ 
+-        for olt_challenge in &olt_challenges {
+-            let mut random = [0u8; 16];
+-            security::fill_random(&mut random).map_err(|_| ())?;
+-            onu_challenges.push(security::onu_random_challenge(olt_challenge, &random));
++        let mut onu_challenges = Vec::new();
++        if self.esc_psk_mode == EnhancedSecurityPskMode::ZeroOem {
++            /* Realtek OEM mib_EnhancedSecCtl.so emits 3 rows (48 bytes) in Attr 5. */
++            onu_challenges.reserve(3);
++            for _ in 0..3 {
++                let mut random = [0u8; 16];
++                security::fill_random(&mut random).map_err(|_| ())?;
++                onu_challenges.push(random);
++            }
++        } else {
++            onu_challenges.reserve(olt_rows.len());
++            for row in &olt_rows {
++                let olt_challenge: [u8; 16] = row[1..17].try_into().map_err(|_| ())?;
++                let mut random = [0u8; 16];
++                security::fill_random(&mut random).map_err(|_| ())?;
++                onu_challenges.push(security::onu_random_challenge(&olt_challenge, &random));
++            }
+         }
+-        let authentication_result =
+-            security::authentication_result(&olt_challenges, &onu_challenges, &[0; 8], true)
+-                .ok_or(())?;
++
++        let olt_slices: Vec<&[u8]> = olt_rows
++            .iter()
++            .map(|row| match mode {
++                ChallengeRowMode::Itu16 => &row[1..17],
++                ChallengeRowMode::Zte17 => &row[0..17],
++            })
++            .collect();
++        let authentication_result = match self.esc_psk_mode {
++            EnhancedSecurityPskMode::ZeroOem => vec![0u8; 16],
++            EnhancedSecurityPskMode::Serial => {
++                let psk = security::psk_from_serial(&self.onu_serial);
++                security::authentication_result(
++                    &psk,
++                    crypto,
++                    &olt_slices,
++                    &onu_challenges,
++                    &[0; 8],
++                    true,
++                )
++                .ok_or(())?
++            }
++            EnhancedSecurityPskMode::Zero => {
++                let psk = [0u8; 16];
++                security::authentication_result(
++                    &psk,
++                    crypto,
++                    &olt_slices,
++                    &onu_challenges,
++                    &[0; 8],
++                    true,
++                )
++                .ok_or(())?
++            }
++            EnhancedSecurityPskMode::Custom(psk) => security::authentication_result(
++                &psk,
++                crypto,
++                &olt_slices,
++                &onu_challenges,
++                &[0; 8],
++                true,
++            )
++            .ok_or(())?,
++        };
+ 
+         let entity = self
+             .entities
+@@ -977,73 +1146,202 @@ impl Mib {
+         }
+         let result_table = entity.attributes.get_mut(&6).ok_or(())?;
+         result_table.table_rows.clear();
+-        result_table
+-            .table_rows
+-            .insert(vec![1], authentication_result.to_vec());
+-
+-        self.queue_table_avc(5, onu_challenges.len() * 16);
+-        self.queue_table_avc(6, 16);
++        for (index, chunk) in authentication_result.chunks_exact(16).enumerate() {
++            result_table
++                .table_rows
++                .insert(vec![(index + 1) as u8], chunk.to_vec());
++        }
++        if let Some(olt_result_table) = entity.attributes.get_mut(&7) {
++            olt_result_table.table_rows.clear();
++        }
++        if let Some(selected_crypto) = entity.attributes.get_mut(&4) {
++            selected_crypto.value = vec![crypto as u8];
++        }
++        if let Some(state) = entity.attributes.get_mut(&9) {
++            state.value = vec![2];
++        }
++
++        self.esc_active_mode = mode;
++        self.esc_active_crypto = crypto;
++
++        let attr5_bytes = onu_challenges.len() * 16;
++        let attr6_bytes = authentication_result.len();
++        self.queue_table_avc(5, attr5_bytes);
++        self.queue_table_avc(6, attr6_bytes);
++        self.queue_avc(9, vec![2]);
++        let attr1_hex: String = attr1.iter().map(|byte| format!("{byte:02x}")).collect();
++        println!(
++            "OMCI ME 332 Step 1 ready: attr1={} ({}B) attr1_cap=0x{:02x} attr2_rows={} attr5_bytes={} attr6_bytes={} crypto={:?} mode={:?} psk={} olt={}",
++            attr1_hex,
++            attr1.len(),
++            attr1_cap,
++            olt_rows.len(),
++            attr5_bytes,
++            attr6_bytes,
++            crypto,
++            mode,
++            self.esc_psk_mode.label(),
++            if olt_vendor.is_empty() {
++                "unknown"
++            } else {
++                &olt_vendor
++            }
++        );
+         Ok(())
+     }
+ 
+     fn enhanced_security_step2(&mut self) -> Result<(), ()> {
+-        let olt_challenges = self.enhanced_security_challenges(2, true)?;
+-        let onu_challenges = self.enhanced_security_challenges(5, false)?;
+-        let expected = security::authentication_result(
+-            &olt_challenges,
+-            &onu_challenges,
+-            &self.onu_serial,
+-            false,
+-        )
+-        .ok_or(())?;
+-        let received = self
+-            .entities
+-            .get(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
+-            .and_then(|entity| entity.attributes.get(&7))
+-            .and_then(|attribute| attribute.table_rows.values().next())
+-            .and_then(|row| row.get(1..17));
++        let Ok(olt_rows) = self.enhanced_security_raw_rows(2) else {
++            self.set_enhanced_authentication_state(4);
++            return Ok(());
++        };
++        let Ok(onu_rows) = self.enhanced_security_raw_rows(5) else {
++            self.set_enhanced_authentication_state(4);
++            return Ok(());
++        };
++        let Ok(olt_res_rows) = self.enhanced_security_raw_rows(7) else {
++            self.set_enhanced_authentication_state(4);
++            return Ok(());
++        };
+ 
+-        if received != Some(expected.as_slice()) {
++        if olt_rows.iter().any(|row| row.len() != 17) {
+             self.set_enhanced_authentication_state(4);
+             return Ok(());
+         }
++        let mut onu_challenges = Vec::with_capacity(onu_rows.len());
++        for row in &onu_rows {
++            let Ok(bytes) = <[u8; 16]>::try_from(row.as_slice()) else {
++                self.set_enhanced_authentication_state(4);
++                return Ok(());
++            };
++            onu_challenges.push(bytes);
++        }
++        for (index, row) in olt_res_rows.iter().enumerate() {
++            if row.len() != 17 || row[0] != (index + 1) as u8 {
++                self.set_enhanced_authentication_state(4);
++                return Ok(());
++            }
++        }
+ 
+-        let name = security::master_session_key_name(&olt_challenges, &onu_challenges).ok_or(())?;
+-        let msk = security::master_session_key(&olt_challenges, &onu_challenges).ok_or(())?;
+-        self.entities
+-            .get_mut(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
+-            .and_then(|entity| entity.attributes.get_mut(&10))
+-            .ok_or(())?
+-            .value = name.to_vec();
+-        /* State 3 is published after the driver installs the OIK. */
+-        self.pending_master_session_key = Some(msk);
+-        Ok(())
+-    }
+-
+-    fn enhanced_security_challenges(
+-        &self,
+-        attribute_index: u8,
+-        indexed: bool,
+-    ) -> Result<Vec<[u8; 16]>, ()> {
+-        let attribute = self
+-            .entities
+-            .get(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
+-            .and_then(|entity| entity.attributes.get(&attribute_index))
+-            .ok_or(())?;
+-        let mut challenges = Vec::with_capacity(attribute.table_rows.len());
+-        for row in attribute.table_rows.values() {
+-            let bytes = if indexed {
+-                row.get(1..17)
++        let mut rx_mac = Vec::with_capacity(32);
++        let mut candidates = Vec::<(ChallengeRowMode, EnhancedCrypto, usize)>::new();
++        if olt_res_rows.len() >= 2 {
++            rx_mac.extend_from_slice(&olt_res_rows[0][1..17]);
++            rx_mac.extend_from_slice(&olt_res_rows[1][1..17]);
++            candidates.push((ChallengeRowMode::Itu16, EnhancedCrypto::HmacSha256, 32));
++            candidates.push((ChallengeRowMode::Zte17, EnhancedCrypto::HmacSha256, 32));
++        } else {
++            rx_mac.extend_from_slice(&olt_res_rows[0][1..17]);
++            let pri_cmac = if self.esc_active_mode == ChallengeRowMode::Zte17 {
++                ChallengeRowMode::Zte17
++            } else {
++                ChallengeRowMode::Itu16
++            };
++            let alt_cmac = if pri_cmac == ChallengeRowMode::Zte17 {
++                ChallengeRowMode::Itu16
++            } else {
++                ChallengeRowMode::Zte17
++            };
++            if self.esc_active_crypto == EnhancedCrypto::HmacSha256 {
++                candidates.push((ChallengeRowMode::Itu16, EnhancedCrypto::HmacSha256, 16));
++                candidates.push((pri_cmac, EnhancedCrypto::AesCmac128, 16));
++                candidates.push((alt_cmac, EnhancedCrypto::AesCmac128, 16));
+             } else {
+-                row.get(0..16)
++                candidates.push((pri_cmac, EnhancedCrypto::AesCmac128, 16));
++                candidates.push((alt_cmac, EnhancedCrypto::AesCmac128, 16));
++                candidates.push((ChallengeRowMode::Itu16, EnhancedCrypto::HmacSha256, 16));
+             }
+-            .ok_or(())?;
+-            challenges.push(bytes.try_into().map_err(|_| ())?);
+         }
+-        if challenges.is_empty() {
+-            return Err(());
++
++        let mut psks = Vec::<(&'static str, [u8; 16])>::with_capacity(3);
++        match self.esc_psk_mode {
++            EnhancedSecurityPskMode::Custom(psk) => {
++                /* Do not fall back to default/zero PSKs when an explicit custom PSK is configured. */
++                psks.push(("custom", psk));
++            }
++            EnhancedSecurityPskMode::Zero | EnhancedSecurityPskMode::ZeroOem => {
++                psks.push(("zero", [0u8; 16]));
++                psks.push(("sn||sn", security::psk_from_serial(&self.onu_serial)));
++                psks.push(("legacy", security::LEGACY_FIXED_PSK));
++            }
++            EnhancedSecurityPskMode::Serial => {
++                psks.push(("sn||sn", security::psk_from_serial(&self.onu_serial)));
++                psks.push(("zero", [0u8; 16]));
++                psks.push(("legacy", security::LEGACY_FIXED_PSK));
++            }
+         }
+-        Ok(challenges)
++
++        let mut matched = None;
++        'search: for (psk_label, psk) in psks {
++            for &(mode, crypto, cmp_len) in &candidates {
++                let olt_slices: Vec<&[u8]> = olt_rows
++                    .iter()
++                    .map(|row| match mode {
++                        ChallengeRowMode::Itu16 => &row[1..17],
++                        ChallengeRowMode::Zte17 => &row[0..17],
++                    })
++                    .collect();
++                if let Some(expected) = security::authentication_result(
++                    &psk,
++                    crypto,
++                    &olt_slices,
++                    &onu_challenges,
++                    &self.onu_serial,
++                    false,
++                ) {
++                    if expected.len() >= cmp_len && rx_mac[..cmp_len] == expected[..cmp_len] {
++                        matched = Some((psk_label, psk, mode, crypto));
++                        break 'search;
++                    }
++                }
++            }
++        }
++
++        let Some((psk_label, matched_psk, matched_mode, matched_crypto)) = matched else {
++            println!("OMCI ME 332 Step 2 mutual authentication mismatch (state=4)");
++            self.set_enhanced_authentication_state(4);
++            return Ok(());
++        };
++
++        let olt_slices: Vec<&[u8]> = olt_rows
++            .iter()
++            .map(|row| match matched_mode {
++                ChallengeRowMode::Itu16 => &row[1..17],
++                ChallengeRowMode::Zte17 => &row[0..17],
++            })
++            .collect();
++        let name = security::master_session_key_name(
++            &matched_psk,
++            matched_crypto,
++            &olt_slices,
++            &onu_challenges,
++        )
++        .ok_or(())?;
++        let msk = security::master_session_key(
++            &matched_psk,
++            matched_crypto,
++            &olt_slices,
++            &onu_challenges,
++        )
++        .ok_or(())?;
++
++        let entity = self
++            .entities
++            .get_mut(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
++            .ok_or(())?;
++        if let Some(selected_crypto) = entity.attributes.get_mut(&4) {
++            selected_crypto.value = vec![matched_crypto as u8];
++        }
++        entity.attributes.get_mut(&10).ok_or(())?.value = name.to_vec();
++        self.esc_active_mode = matched_mode;
++        self.esc_active_crypto = matched_crypto;
++        println!(
++            "OMCI ME 332 Step 2 verified: crypto={:?} mode={:?} psk={}",
++            matched_crypto, matched_mode, psk_label
++        );
++        /* Attr 10 (MSK name) and Attr 9 (state 3) AVCs are published after kernel OIK install. */
++        self.pending_master_session_key = Some(msk);
++        Ok(())
+     }
+ 
+     fn queue_table_avc(&mut self, attribute_index: u8, byte_length: usize) {
+@@ -1075,6 +1373,10 @@ impl Mib {
+         self.pending_master_session_key.take()
+     }
+ 
++    pub fn take_pending_olt_reboot(&mut self) -> bool {
++        std::mem::take(&mut self.pending_olt_reboot)
++    }
++
+     pub fn set_onu_serial(&mut self, serial: [u8; 8]) {
+         self.onu_serial = serial;
+         /* ONU-G attribute 3 and Class 332 use the same active PLOAM serial number. */
+@@ -1089,13 +1391,126 @@ impl Mib {
+     }
+ 
+     pub fn complete_master_session_key_install(&mut self, installed: bool) {
+-        self.set_enhanced_authentication_state(if installed { 3 } else { 4 });
++        if installed {
++            if let Some(msk_name) = self
++                .entities
++                .get(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
++                .and_then(|entity| entity.attributes.get(&10))
++                .map(|attribute| attribute.value.clone())
++            {
++                self.queue_avc(10, msk_name);
++            }
++            self.set_enhanced_authentication_state(3);
++        } else {
++            self.set_enhanced_authentication_state(4);
++        }
+     }
+ 
+     pub fn take_attribute_value_changes(&mut self) -> Vec<AttributeValueChange> {
+         std::mem::take(&mut self.attribute_value_changes)
+     }
+ 
++    pub fn take_test_results(&mut self) -> Vec<TestResultNotification> {
++        std::mem::take(&mut self.test_results)
++    }
++
++    fn handle_test(&mut self, request: &Request<'_>) -> Response {
++        /*
++         * Support both the general/OEM layout (test type 0x07 in payload[0])
++         * and the ITU-T G.988 A.2.18 / A.3.18 optical line supervision layout
++         * (2-byte test config in payload[0..2], test type bits 3..0 = 0x07 in
++         * payload[2], used by Huawei MA5800 OLTs).
++         */
++        let first = request.payload.first().copied().unwrap_or(0x07);
++        let is_self_test = (first & 0x0f) == 0x07
++            || request
++                .payload
++                .get(2)
++                .is_some_and(|&byte| (byte & 0x0f) == 0x07);
++        match request.class_id {
++            CLASS_ANI_G => {
++                let entity = self
++                    .entities
++                    .get(&(CLASS_ANI_G, request.entity_id))
++                    .or_else(|| {
++                        self.entities
++                            .iter()
++                            .find_map(|(&(class_id, _), e)| (class_id == CLASS_ANI_G).then_some(e))
++                    });
++                let Some(anig) = entity else {
++                    return self.entity_error(request);
++                };
++                println!(
++                    "OMCI ANI-G TEST: entity=0x{:04x} tci=0x{:04x} hdr={:02x}{:02x}{:02x}{:02x} self_test={}",
++                    request.entity_id,
++                    request.tci,
++                    request.payload.first().copied().unwrap_or(0),
++                    request.payload.get(1).copied().unwrap_or(0),
++                    request.payload.get(2).copied().unwrap_or(0),
++                    request.payload.get(3).copied().unwrap_or(0),
++                    is_self_test
++                );
++                if is_self_test {
++                    let rx_dbm_002 = anig
++                        .attributes
++                        .get(&10)
++                        .and_then(|attr| be_u16(&attr.value))
++                        .map(|v| v as i16)
++                        .unwrap_or(-9000);
++                    let tx_dbm_002 = anig
++                        .attributes
++                        .get(&14)
++                        .and_then(|attr| be_u16(&attr.value))
++                        .map(|v| v as i16)
++                        .unwrap_or(1250);
++                    /* Convert dBm (0.002 dB) to dBuW (+30 dB = +15000 steps) per ITU-T G.988 §9.2.1. */
++                    let rx_dbu_002 = rx_dbm_002.saturating_add(15000) as u16;
++                    let tx_dbu_002 = tx_dbm_002.saturating_add(15000) as u16;
++                    let vcc_20mv: u16 = 165; // 3.30 V
++                    let bias_2ua: u16 = 7500; // 15.0 mA
++                    let temp_256: u16 = 11520; // 45.0 degC
++
++                    let mut body = Vec::with_capacity(15);
++                    body.push(0x01);
++                    body.extend_from_slice(&vcc_20mv.to_be_bytes());
++                    body.push(0x03);
++                    body.extend_from_slice(&rx_dbu_002.to_be_bytes());
++                    body.push(0x05);
++                    body.extend_from_slice(&tx_dbu_002.to_be_bytes());
++                    body.push(0x09);
++                    body.extend_from_slice(&bias_2ua.to_be_bytes());
++                    body.push(0x0c);
++                    body.extend_from_slice(&temp_256.to_be_bytes());
++
++                    self.test_results.push(TestResultNotification {
++                        encoding: request.encoding,
++                        tci: request.tci,
++                        class_id: request.class_id,
++                        entity_id: request.entity_id,
++                        body,
++                    });
++                }
++                Response::new(request, RESULT_SUCCESS)
++            }
++            CLASS_ONU_G => {
++                if !self.entities.contains_key(&(CLASS_ONU_G, request.entity_id)) {
++                    return self.entity_error(request);
++                }
++                if is_self_test {
++                    self.test_results.push(TestResultNotification {
++                        encoding: request.encoding,
++                        tci: request.tci,
++                        class_id: request.class_id,
++                        entity_id: request.entity_id,
++                        body: vec![0x55],
++                    });
++                }
++                Response::new(request, RESULT_SUCCESS)
++            }
++            _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
++        }
++    }
++
+     fn handle_set_table(&mut self, request: &Request<'_>) -> Response {
+         let class_known = self.known_classes.contains(&request.class_id);
+         let Some(entity) = self
+@@ -1157,7 +1572,11 @@ impl Mib {
+         self.table_snapshot = None;
+         self.upload_snapshot.clear();
+         self.pending_master_session_key = None;
++        self.pending_olt_reboot = false;
+         self.attribute_value_changes.clear();
++        self.test_results.clear();
++        self.esc_active_mode = ChallengeRowMode::Itu16;
++        self.esc_active_crypto = EnhancedCrypto::AesCmac128;
+         Response::new(request, 0)
+     }
+ 
+@@ -1168,6 +1587,14 @@ impl Mib {
+         Response::synchronize_time_success(request)
+     }
+ 
++    fn handle_reboot(&mut self, request: &Request<'_>) -> Response {
++        if request.class_id != CLASS_ONU_G || request.entity_id != 0 {
++            return self.entity_error(request);
++        }
++        self.pending_olt_reboot = true;
++        Response::new(request, RESULT_SUCCESS)
++    }
++
+     fn increment_mib_sync(&mut self) {
+         if let Some(sync) = self
+             .entities
+@@ -1701,8 +2128,14 @@ mod tests {
+             upload_snapshot: Vec::new(),
+             onu_serial: [0; 8],
+             pending_master_session_key: None,
++            pending_olt_reboot: false,
+             attribute_value_changes: Vec::new(),
++            test_results: Vec::new(),
+             enhanced_security: true,
++            esc_psk_mode: EnhancedSecurityPskMode::Serial,
++            esc_crypto_override: EnhancedSecurityCryptoMode::Auto,
++            esc_active_mode: ChallengeRowMode::Itu16,
++            esc_active_crypto: EnhancedCrypto::AesCmac128,
+         }
+     }
+ 
+@@ -2565,4 +2998,477 @@ mod tests {
+             }]
+         );
+     }
++
++    #[test]
++    fn me332_huawei_mutual_auth_step1_and_step2_with_sn_psk() {
++        let mut identity = IdentityConfig::default();
++        identity.serial_number = b"TEST11223344".to_vec();
++        let mut mib = Mib::from_identity(&identity);
++
++        /* Verify G.988 initial values: Attr 9 = 1, Attr 10 = [0xff; 16]. */
++        let esc = &mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)];
++        assert_eq!(esc.attributes[&9].value, vec![1]);
++        assert_eq!(esc.attributes[&10].value, vec![0xff; 16]);
++
++        /* Set OLT-G vendor = HWTC. */
++        let olt_vendor = b"HWTC";
++        let set_olt = Request {
++            encoding: Encoding::Extended,
++            tci: 1,
++            message_type: 0x48,
++            action: ACTION_SET,
++            class_id: CLASS_OLT_G,
++            entity_id: 0,
++            attribute_mask: 0x8000,
++            payload: olt_vendor,
++            content: olt_vendor,
++        };
++        assert_eq!(mib.dispatch(&set_olt).result(), Some(RESULT_SUCCESS));
++
++        /* Combined Extended Set: Attr 1 (AES-CMAC-128 cap=0x01) + Attr 2 (row 1) + Attr 3 (=1). */
++        let mut step1_content = Vec::new();
++        let mut attr1 = [0u8; 16];
++        attr1[15] = 0x01;
++        step1_content.extend_from_slice(&attr1);
++        let mut olt_chal_row = [0u8; 17];
++        olt_chal_row[0] = 1;
++        olt_chal_row[1..17].copy_from_slice(&[0x3a; 16]);
++        step1_content.extend_from_slice(&olt_chal_row);
++        step1_content.push(1);
++
++        let set_s1 = Request {
++            encoding: Encoding::Extended,
++            tci: 2,
++            message_type: 0x48,
++            action: ACTION_SET,
++            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
++            entity_id: 0,
++            attribute_mask: 0xe000, // Attr 1 | Attr 2 | Attr 3
++            payload: &step1_content,
++            content: &step1_content,
++        };
++        assert_eq!(mib.dispatch(&set_s1).result(), Some(RESULT_SUCCESS));
++
++        /* Step 1 must set Attr 4 = 1, Attr 9 = 2, and emit 3 AVCs: Attr 5, Attr 6, Attr 9. */
++        let avcs = mib.take_attribute_value_changes();
++        let esc = &mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)];
++        assert_eq!(esc.attributes[&4].value, vec![1]);
++        assert_eq!(esc.attributes[&9].value, vec![2]);
++        assert_eq!(avcs.len(), 3);
++        assert_eq!(avcs[0].attribute_mask, attribute_bit(5).unwrap());
++        assert_eq!(avcs[0].value, 16u32.to_be_bytes());
++        assert_eq!(avcs[1].attribute_mask, attribute_bit(6).unwrap());
++        assert_eq!(avcs[1].value, 16u32.to_be_bytes());
++        assert_eq!(avcs[2].attribute_mask, attribute_bit(9).unwrap());
++        assert_eq!(avcs[2].value, vec![2]);
++
++        /* Verify ONU challenge bytes are non-zero and ONU auth result uses SN||SN PSK. */
++        let onu_chal: [u8; 16] = esc.attributes[&5].table_rows[&vec![1]]
++            .as_slice()
++            .try_into()
++            .unwrap();
++        assert!(onu_chal.iter().all(|&b| b != 0));
++        let serial = [0x54, 0x45, 0x53, 0x54, 0x11, 0x22, 0x33, 0x44];
++        let psk = security::psk_from_serial(&serial);
++        let exp_onu_res = security::authentication_result(
++            &psk,
++            EnhancedCrypto::AesCmac128,
++            &[&olt_chal_row[1..17]],
++            &[onu_chal],
++            &[0; 8],
++            true,
++        )
++        .unwrap();
++        assert_eq!(esc.attributes[&6].table_rows[&vec![1]], exp_onu_res);
++
++        /* Step 2: OLT computes OLT auth result with SN||SN PSK and sends combined Attr 7 + Attr 8 = 1. */
++        let olt_res = security::authentication_result(
++            &psk,
++            EnhancedCrypto::AesCmac128,
++            &[&olt_chal_row[1..17]],
++            &[onu_chal],
++            &serial,
++            false,
++        )
++        .unwrap();
++        let mut step2_content = Vec::with_capacity(18);
++        step2_content.push(1);
++        step2_content.extend_from_slice(&olt_res);
++        step2_content.push(1);
++        let set_s2 = Request {
++            encoding: Encoding::Extended,
++            tci: 3,
++            message_type: 0x48,
++            action: ACTION_SET,
++            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
++            entity_id: 0,
++            attribute_mask: 0x0300, // Attr 7 | Attr 8
++            payload: &step2_content,
++            content: &step2_content,
++        };
++        assert_eq!(mib.dispatch(&set_s2).result(), Some(RESULT_SUCCESS));
++
++        let msk = mib.take_pending_master_session_key().expect("MSK derived");
++        let exp_msk = security::master_session_key(
++            &psk,
++            EnhancedCrypto::AesCmac128,
++            &[&olt_chal_row[1..17]],
++            &[onu_chal],
++        )
++        .unwrap();
++        let exp_name = security::master_session_key_name(
++            &psk,
++            EnhancedCrypto::AesCmac128,
++            &[&olt_chal_row[1..17]],
++            &[onu_chal],
++        )
++        .unwrap();
++        assert_eq!(msk, exp_msk);
++
++        /* Complete MSK install -> queues Attr 10 (16B msk_name) AVC then Attr 9 (= 3) AVC. */
++        mib.complete_master_session_key_install(true);
++        let avcs2 = mib.take_attribute_value_changes();
++        assert_eq!(avcs2.len(), 2);
++        assert_eq!(avcs2[0].attribute_mask, attribute_bit(10).unwrap());
++        assert_eq!(avcs2[0].value, exp_name);
++        assert_eq!(avcs2[1].attribute_mask, attribute_bit(9).unwrap());
++        assert_eq!(avcs2[1].value, vec![3]);
++    }
++
++    #[test]
++    fn me332_hmac_sha256_and_zero_psk_fallback_work() {
++        let mut identity = IdentityConfig::default();
++        identity.serial_number = b"TEST11223344".to_vec();
++        let mut mib = Mib::from_identity(&identity);
++
++        /* Set OLT-G vendor = HWTC and Attr 1 cap = 0x02 (HMAC-SHA-256). */
++        let set_olt = Request {
++            encoding: Encoding::Extended,
++            tci: 1,
++            message_type: 0x48,
++            action: ACTION_SET,
++            class_id: CLASS_OLT_G,
++            entity_id: 0,
++            attribute_mask: 0x8000,
++            payload: b"HWTC",
++            content: b"HWTC",
++        };
++        assert_eq!(mib.dispatch(&set_olt).result(), Some(RESULT_SUCCESS));
++
++        let mut step1_content = Vec::new();
++        let mut attr1 = [0u8; 16];
++        attr1[15] = 0x02;
++        step1_content.extend_from_slice(&attr1);
++        let mut olt_chal_row = [0u8; 17];
++        olt_chal_row[0] = 1;
++        olt_chal_row[1..17].copy_from_slice(&[0x55; 16]);
++        step1_content.extend_from_slice(&olt_chal_row);
++        step1_content.push(1);
++        let set_s1 = Request {
++            encoding: Encoding::Extended,
++            tci: 2,
++            message_type: 0x48,
++            action: ACTION_SET,
++            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
++            entity_id: 0,
++            attribute_mask: 0xe000,
++            payload: &step1_content,
++            content: &step1_content,
++        };
++        assert_eq!(mib.dispatch(&set_s1).result(), Some(RESULT_SUCCESS));
++
++        let avcs = mib.take_attribute_value_changes();
++        let esc = &mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)];
++        assert_eq!(esc.attributes[&4].value, vec![2]);
++        assert_eq!(esc.attributes[&6].table_rows.len(), 2);
++        assert_eq!(avcs[1].value, 32u32.to_be_bytes());
++
++        /* Step 2 using all-zero PSK fallback with 32-byte HMAC-SHA-256 OLT result. */
++        let onu_chal: [u8; 16] = esc.attributes[&5].table_rows[&vec![1]]
++            .as_slice()
++            .try_into()
++            .unwrap();
++        let serial = [0x54, 0x45, 0x53, 0x54, 0x11, 0x22, 0x33, 0x44];
++        let zero_psk = [0u8; 16];
++        let olt_res = security::authentication_result(
++            &zero_psk,
++            EnhancedCrypto::HmacSha256,
++            &[&olt_chal_row[1..17]],
++            &[onu_chal],
++            &serial,
++            false,
++        )
++        .unwrap();
++        assert_eq!(olt_res.len(), 32);
++
++        let mut row1 = vec![1u8];
++        row1.extend_from_slice(&olt_res[0..16]);
++        let mut row2 = vec![2u8];
++        row2.extend_from_slice(&olt_res[16..32]);
++        for (tci, row) in [(3, &row1), (4, &row2)] {
++            let set_row = Request {
++                encoding: Encoding::Extended,
++                tci,
++                message_type: 0x48,
++                action: ACTION_SET,
++                class_id: CLASS_ENHANCED_SECURITY_CONTROL,
++                entity_id: 0,
++                attribute_mask: attribute_bit(7).unwrap(),
++                payload: row,
++                content: row,
++            };
++            assert_eq!(mib.dispatch(&set_row).result(), Some(RESULT_SUCCESS));
++        }
++        let set_s2 = Request {
++            encoding: Encoding::Extended,
++            tci: 5,
++            message_type: 0x48,
++            action: ACTION_SET,
++            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
++            entity_id: 0,
++            attribute_mask: attribute_bit(8).unwrap(),
++            payload: &[1],
++            content: &[1],
++        };
++        assert_eq!(mib.dispatch(&set_s2).result(), Some(RESULT_SUCCESS));
++        assert!(mib.take_pending_master_session_key().is_some());
++    }
++
++    #[test]
++    fn ani_g_and_onu_g_answer_optical_and_self_test() {
++        /* Both standard ANI-G entity 1 and ALCL HGU entity 0x8001 are pre-populated. */
++        for entity_id in [1u16, 0x8001u16] {
++            let mut mib = Mib::from_identity(&IdentityConfig::default());
++            let test_req = Request {
++                encoding: Encoding::Extended,
++                tci: 0x917c,
++                message_type: 0x52,
++                action: ACTION_TEST,
++                class_id: CLASS_ANI_G,
++                entity_id,
++                attribute_mask: 0,
++                payload: &[0x07],
++                content: &[],
++            };
++            assert_eq!(mib.dispatch(&test_req).result(), Some(RESULT_SUCCESS));
++            let results = mib.take_test_results();
++            assert_eq!(results.len(), 1);
++            assert_eq!(results[0].tci, 0x917c);
++            assert_eq!(results[0].class_id, CLASS_ANI_G);
++            assert_eq!(results[0].entity_id, entity_id);
++            assert_eq!(
++                results[0].body,
++                vec![
++                    0x01, 0x00, 0xa5, // 3.30 V
++                    0x03, 0x17, 0x70, // -18.0 dBm (+12.0 dBuW)
++                    0x05, 0x3f, 0x7a, // +2.5 dBm (+32.5 dBuW)
++                    0x09, 0x1d, 0x4c, // 15.0 mA
++                    0x0c, 0x2d, 0x00, // 45.0 degC
++                ]
++            );
++        }
++
++        let mut mib = Mib::from_identity(&IdentityConfig::default());
++        let onu_test = Request {
++            encoding: Encoding::Baseline,
++            tci: 0x0042,
++            message_type: 0x52,
++            action: ACTION_TEST,
++            class_id: CLASS_ONU_G,
++            entity_id: 0,
++            attribute_mask: 0,
++            payload: &[0x07],
++            content: &[],
++        };
++        assert_eq!(mib.dispatch(&onu_test).result(), Some(RESULT_SUCCESS));
++        let results = mib.take_test_results();
++        assert_eq!(results.len(), 1);
++        assert_eq!(results[0].body, vec![0x55]);
++    }
++
++    #[test]
++    fn huawei_short_extended_create_and_g988_pm_mes_succeed() {
++        let mut mib = Mib::from_identity(&IdentityConfig::default());
++
++        /* Extended OMCI Create ME 280 carrying 8-byte CIR+PIR and omitting trailing optional fields. */
++        let td_payload = [0x00, 0x00, 0x00, 0x00, 0x0b, 0xeb, 0xc2, 0x00];
++        let create_td = Request {
++            encoding: Encoding::Extended,
++            tci: 0xb430,
++            message_type: 0x44,
++            action: ACTION_CREATE,
++            class_id: CLASS_TRAFFIC_DESCRIPTOR,
++            entity_id: 1,
++            attribute_mask: 0,
++            payload: &td_payload,
++            content: &td_payload,
++        };
++        assert_eq!(mib.dispatch(&create_td).result(), Some(RESULT_SUCCESS));
++        let entity = &mib.entities[&(CLASS_TRAFFIC_DESCRIPTOR, 1)];
++        assert_eq!(entity.attributes[&1].value, &td_payload[0..4]);
++        assert_eq!(entity.attributes[&2].value, &td_payload[4..8]);
++        assert_eq!(entity.attributes[&3].value, &[0, 0, 0, 0]);
++
++        let thr = [0x00, 0x13];
++        for class_id in [
++            CLASS_MAC_BRIDGE_PM_HISTORY_DATA,
++            CLASS_DOT1X_PM_HISTORY_DATA,
++            CLASS_GEM_PORT_CTP_PM_HISTORY_DATA,
++            CLASS_XGPON_TC_PM_HISTORY_DATA,
++            CLASS_XGPON_DS_MGMT_PM_HISTORY_DATA,
++            CLASS_XGPON_US_MGMT_PM_HISTORY_DATA,
++            CLASS_ENHANCED_FEC_PM_HISTORY_DATA,
++        ] {
++            let req = Request {
++                encoding: Encoding::Extended,
++                tci: 0xb43c,
++                message_type: 0x44,
++                action: ACTION_CREATE,
++                class_id,
++                entity_id: 1,
++                attribute_mask: 0,
++                payload: &thr,
++                content: &thr,
++            };
++            assert_eq!(
++                mib.dispatch(&req).result(),
++                Some(RESULT_SUCCESS),
++                "class {class_id} create must succeed"
++            );
++        }
++
++        let ctrl = [0x00, 0x00, 0x00, 0x0b, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++        for class_id in [
++            CLASS_ETHERNET_FRAME_EXTENDED_PM_64BIT,
++            CLASS_ETHERNET_FRAME_EXTENDED_PM_64BIT_426,
++        ] {
++            let req = Request {
++                encoding: Encoding::Extended,
++                tci: 0xb459,
++                message_type: 0x44,
++                action: ACTION_CREATE,
++                class_id,
++                entity_id: 1,
++                attribute_mask: 0,
++                payload: &ctrl,
++                content: &ctrl,
++            };
++            assert_eq!(mib.dispatch(&req).result(), Some(RESULT_SUCCESS));
++        }
++    }
++
++    #[test]
++    fn onu_g_reboot_queues_pon_reregister_and_rejects_other_me() {
++        let mut mib = Mib::from_identity(&IdentityConfig::default());
++        let reboot = Request {
++            encoding: Encoding::Baseline,
++            tci: 0x1234,
++            message_type: 0x40 | ACTION_REBOOT,
++            action: ACTION_REBOOT,
++            class_id: CLASS_ONU_G,
++            entity_id: 0,
++            attribute_mask: 0,
++            payload: &[],
++            content: &[],
++        };
++        assert_eq!(mib.dispatch(&reboot).result(), Some(RESULT_SUCCESS));
++        assert!(mib.take_pending_olt_reboot());
++        assert!(!mib.take_pending_olt_reboot());
++
++        let wrong_instance = Request {
++            entity_id: 1,
++            ..reboot
++        };
++        assert_eq!(
++            mib.dispatch(&wrong_instance).result(),
++            Some(RESULT_UNKNOWN_INSTANCE)
++        );
++        assert!(!mib.take_pending_olt_reboot());
++    }
++
++    #[test]
++    fn ani_g_test_supports_huawei_a318_offset_and_me247_get_succeeds() {
++        let mut mib = Mib::from_identity(&IdentityConfig::default());
++
++        /* ITU-T G.988 A.2.18 / A.3.18: 2-byte test config + byte 2 self-test 0x07. */
++        let mut a318_payload = [0u8; 32];
++        a318_payload[2] = 0x07;
++        let test_req = Request {
++            encoding: Encoding::Baseline,
++            tci: 0xb6ad,
++            message_type: 0x52,
++            action: ACTION_TEST,
++            class_id: CLASS_ANI_G,
++            entity_id: 1,
++            attribute_mask: 0,
++            payload: &a318_payload,
++            content: &a318_payload[2..],
++        };
++        assert_eq!(mib.dispatch(&test_req).result(), Some(RESULT_SUCCESS));
++        let results = mib.take_test_results();
++        assert_eq!(results.len(), 1);
++        assert_eq!(results[0].tci, 0xb6ad);
++        assert_eq!(results[0].body.len(), 15);
++
++        /* ZTE Combo OLT Get ME 247:0 mask=0x2000 (Attr 3) must succeed without MIB upload pollution. */
++        let get_247 = Request {
++            encoding: Encoding::Baseline,
++            tci: 0x2544,
++            message_type: 0x49,
++            action: ACTION_GET,
++            class_id: CLASS_VENDOR_247,
++            entity_id: 0,
++            attribute_mask: 0x2000,
++            payload: &[0x20, 0x00],
++            content: &[],
++        };
++        assert_eq!(mib.dispatch(&get_247).result(), Some(RESULT_SUCCESS));
++    }
++
++    #[test]
++    fn enhanced_security_zero_oem_and_crypto_override_work() {
++        let mut identity = IdentityConfig::default();
++        identity.omci_psk = EnhancedSecurityPskMode::ZeroOem;
++        identity.enhanced_security_crypto = EnhancedSecurityCryptoMode::AesCmac128;
++        let mut mib = Mib::from_identity(&identity);
++
++        let mut cap = [0u8; 16];
++        cap[15] = 0x03;
++        let set_cap = Request {
++            encoding: Encoding::Baseline,
++            tci: 1,
++            message_type: 0x48,
++            action: ACTION_SET,
++            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
++            entity_id: 0,
++            attribute_mask: attribute_bit(1).unwrap(),
++            payload: &cap,
++            content: &cap,
++        };
++        assert_eq!(mib.dispatch(&set_cap).result(), Some(RESULT_SUCCESS));
++
++        let mut olt_row = vec![1u8];
++        olt_row.extend_from_slice(&[0x33u8; 16]);
++        let set_chal = Request {
++            attribute_mask: attribute_bit(2).unwrap(),
++            payload: &olt_row,
++            content: &olt_row,
++            ..set_cap
++        };
++        assert_eq!(mib.dispatch(&set_chal).result(), Some(RESULT_SUCCESS));
++
++        let one = [1u8];
++        let trigger1 = Request {
++            attribute_mask: attribute_bit(3).unwrap(),
++            payload: &one,
++            content: &one,
++            ..set_cap
++        };
++        assert_eq!(mib.dispatch(&trigger1).result(), Some(RESULT_SUCCESS));
++
++        let esc = &mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)];
++        assert_eq!(esc.attributes[&4].value, vec![EnhancedCrypto::AesCmac128 as u8]);
++        assert_eq!(esc.attributes[&5].table_rows.len(), 3);
++        assert_eq!(esc.attributes[&6].table_rows[&vec![1]], vec![0u8; 16]);
++    }
+ }
+diff --git a/airoha-pon-daemons/src/src/omci/mod.rs b/airoha-pon-daemons/src/src/omci/mod.rs
+index c559550..e617e5e 100644
+--- a/airoha-pon-daemons/src/src/omci/mod.rs
++++ b/airoha-pon-daemons/src/src/omci/mod.rs
+@@ -19,15 +19,79 @@ mod security;
+ use std::collections::VecDeque;
+ use std::io;
+ use std::path::Path;
++use std::time::{Duration, Instant};
+ 
+ use self::backend::DataPathBackend;
++use self::config::OmciHexLogMode;
+ use self::control::{start_server, StatusHub};
+ use self::mib::{Mib, CLASS_CTC_LOID_AUTH};
+-use self::protocol::{Request, Response, ACTION_SET};
++use self::protocol::{
++    Request, Response, ACTION_REBOOT, ACTION_SET, ACTION_SYNCHRONIZE_TIME, ACTION_TEST,
++};
++use crate::runtime::{interface_carrier_up, parent_interface_name, reregister_pon_interface};
+ use crate::transport::{line_is_down, PacketSocket, PACKET_OUTGOING};
+ 
+ const RECEIVE_BUFFER_LEN: usize = 2048;
+ const RESPONSE_CACHE_SIZE: usize = 32;
++/* Wait for the OMCI Reboot response to leave the TX queue before bouncing the PON link. */
++const OLT_REBOOT_DELAY: Duration = Duration::from_millis(500);
++/* Rate-limit OLT-initiated reboots so a misbehaving OLT cannot keep the line down. */
++const OLT_REBOOT_MAX: u32 = 3;
++const OLT_REBOOT_WINDOW: Duration = Duration::from_secs(10 * 60);
++
++#[derive(Default)]
++struct OltRebootGuard {
++    window_start: Option<Instant>,
++    count: u32,
++}
++
++impl OltRebootGuard {
++    fn allow(&mut self, now: Instant) -> bool {
++        let expired = self
++            .window_start
++            .is_none_or(|start| now.saturating_duration_since(start) >= OLT_REBOOT_WINDOW);
++        if self.count == 0 || expired {
++            self.window_start = Some(now);
++            self.count = 0;
++        }
++        if self.count >= OLT_REBOOT_MAX {
++            return false;
++        }
++        self.count += 1;
++        true
++    }
++}
++
++fn execute_olt_reboot(
++    omci_interface: &str,
++    parent_pon: Option<&str>,
++    guard: &mut OltRebootGuard,
++    cache: &mut VecDeque<CachedResponse>,
++) {
++    let Some(pon_iface) = parent_pon else {
++        println!("OMCI Reboot from OLT: skipped because parent PON interface is unknown");
++        return;
++    };
++    /* Fail-closed: if carrier already dropped (e.g. OLT deactivated laser), do not touch ponX. */
++    if !interface_carrier_up(omci_interface) {
++        println!("OMCI Reboot from OLT: skipped because {omci_interface} carrier is already down");
++        return;
++    }
++    if !guard.allow(Instant::now()) {
++        println!(
++            "OMCI Reboot from OLT not carried out: {} already within {} min",
++            OLT_REBOOT_MAX,
++            OLT_REBOOT_WINDOW.as_secs() / 60
++        );
++        return;
++    }
++    cache.clear();
++    match reregister_pon_interface(pon_iface) {
++        Ok(true) => println!("OMCI Reboot from OLT: re-registered PON link on {pon_iface}"),
++        Ok(false) => println!("OMCI Reboot from OLT: skipped because {pon_iface} is already down"),
++        Err(error) => println!("OMCI Reboot from OLT: re-registration failed on {pon_iface}: {error}"),
++    }
++}
+ 
+ pub use self::config::IdentityConfig;
+ 
+@@ -67,6 +131,36 @@ fn cache_insert(cache: &mut VecDeque<CachedResponse>, frame: &[u8], response: &R
+     });
+ }
+ 
++fn format_hex(bytes: &[u8]) -> String {
++    let mut out = String::with_capacity(bytes.len() * 2);
++    for byte in bytes {
++        use std::fmt::Write;
++        let _ = write!(&mut out, "{byte:02x}");
++    }
++    out
++}
++
++fn should_log_omci_hex(
++    mode: OmciHexLogMode,
++    class_id: u16,
++    action: u8,
++    result: Option<u8>,
++) -> bool {
++    match mode {
++        OmciHexLogMode::Off => false,
++        OmciHexLogMode::All => true,
++        OmciHexLogMode::Focused => {
++            matches!(
++                class_id,
++                247 | 332 | 350 | 351 | 373 | 0xffb1 | 0xfff9 | 0xfffa
++            ) || action == ACTION_TEST
++                || action == ACTION_REBOOT
++                || action == ACTION_SYNCHRONIZE_TIME
++                || matches!(result, Some(code) if code != 0)
++        }
++    }
++}
++
+ pub fn run_agent(
+     interface: &str,
+     mut identity: IdentityConfig,
+@@ -75,6 +169,9 @@ pub fn run_agent(
+     let loid_configured = !identity.loid.is_empty();
+     let omcc_version = identity.omcc_version;
+     let disable_enhanced_security = identity.disable_enhanced_security;
++    let omci_psk_label = identity.omci_psk.label();
++    let esc_crypto_label = identity.enhanced_security_crypto.label();
++    let log_omci_hex = identity.log_omci_hex;
+     let mut backend = DataPathBackend::for_omci_interface(interface, identity.alloc_id_timeout)?;
+     if let Some(serial) = backend.active_serial_number()? {
+         identity.serial_number = serial.to_vec();
+@@ -92,29 +189,68 @@ pub fn run_agent(
+     let _control_server = start_server(control_socket, status.clone())?;
+     let mut receive_buffer = [0u8; RECEIVE_BUFFER_LEN];
+     let mut cache = VecDeque::<CachedResponse>::with_capacity(RESPONSE_CACHE_SIZE);
++    let parent_pon = parent_interface_name(interface).ok();
++    let mut olt_reboot_due: Option<Instant> = None;
++    let mut olt_reboot_guard = OltRebootGuard::default();
+ 
+     println!(
+-        "OMCI agent started: interface={} control_socket={} loid_configured={} omcc_version=0x{:02x} disable_enhanced_security={}",
++        "OMCI agent started: interface={} control_socket={} loid_configured={} omcc_version=0x{:02x} disable_enhanced_security={} omci_psk={} enhanced_security_crypto={} log_omci_hex={}",
+         interface,
+         control_socket.display(),
+         loid_configured,
+         omcc_version,
+-        disable_enhanced_security
++        disable_enhanced_security,
++        omci_psk_label,
++        esc_crypto_label,
++        log_omci_hex.label()
+     );
+ 
+     loop {
+-        if let Some(interval) = backend.recheck_interval() {
++        if let Some(due) = olt_reboot_due {
++            if Instant::now() >= due {
++                olt_reboot_due = None;
++                execute_olt_reboot(
++                    interface,
++                    parent_pon.as_deref(),
++                    &mut olt_reboot_guard,
++                    &mut cache,
++                );
++                continue;
++            }
++        }
++        let reboot_remaining =
++            olt_reboot_due.map(|due| due.saturating_duration_since(Instant::now()));
++        let wait_timeout = match (backend.recheck_interval(), reboot_remaining) {
++            (Some(a), Some(b)) => Some(a.min(b)),
++            (Some(a), None) => Some(a),
++            (None, Some(b)) => Some(b),
++            (None, None) => None,
++        };
++        if let Some(interval) = wait_timeout {
+             match socket.wait_readable(interval) {
+                 Ok(true) => {}
+                 Ok(false) => {
+-                    // The kernel may have applied deferred paths since the last OMCI request.
+-                    let provisioning = mib.provisioning_snapshot();
+-                    backend.reconcile(&provisioning);
+-                    status.record_provisioning(
+-                        provisioning,
+-                        mib.data_path_graph(),
+-                        backend.status(),
+-                    );
++                    if let Some(due) = olt_reboot_due {
++                        if Instant::now() >= due {
++                            olt_reboot_due = None;
++                            execute_olt_reboot(
++                                interface,
++                                parent_pon.as_deref(),
++                                &mut olt_reboot_guard,
++                                &mut cache,
++                            );
++                        }
++                    }
++                    if backend.recheck_interval().is_some() {
++                        // The kernel may have applied deferred paths since the last OMCI request.
++                        let provisioning = mib.provisioning_snapshot();
++                        backend.reconcile(&provisioning);
++                        status.record_provisioning(
++                            provisioning,
++                            mib.data_path_graph(),
++                            backend.status(),
++                        );
++                    }
+                     continue;
+                 }
+                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+@@ -129,6 +265,7 @@ pub fn run_agent(
+                 if line_is_down(&error) && socket.interface_present() {
+                     // Retransmissions never span a line down; the MIB itself is retained.
+                     cache.clear();
++                    olt_reboot_due = None;
+                     continue;
+                 }
+                 return Err(error);
+@@ -162,56 +299,122 @@ pub fn run_agent(
+             );
+         }
+ 
+-        let (response, retransmission, attribute_value_changes) = match cache_lookup(
+-            &cache,
+-            received.bytes,
+-        ) {
+-            Some(response) => (response, true, Vec::new()),
+-            None => {
+-                if let Some(serial) = backend.active_serial_number()? {
+-                    mib.set_onu_serial(serial);
+-                }
+-                let response = mib.dispatch(&request);
+-                if let Some(msk) = mib.take_pending_master_session_key() {
+-                    let install_result = backend.install_master_session_key(&msk);
+-                    let installed = install_result.is_ok();
+-                    mib.complete_master_session_key_install(installed);
+-                    match install_result {
+-                        Ok(()) => println!("OMCI enhanced security authentication: accepted"),
+-                        Err(error) => println!(
+-                            "OMCI enhanced security authentication: kernel key install failed: {error}"
+-                        ),
++        let cached = if request.action == ACTION_TEST || request.action == ACTION_REBOOT {
++            None
++        } else {
++            cache_lookup(&cache, received.bytes)
++        };
++        let (response, retransmission, test_results, attribute_value_changes, requested_reboot) =
++            match cached {
++                Some(response) => (response, true, Vec::new(), Vec::new(), false),
++                None => {
++                    if let Some(serial) = backend.active_serial_number()? {
++                        mib.set_onu_serial(serial);
+                     }
++                    let response = mib.dispatch(&request);
++                    if let Some(msk) = mib.take_pending_master_session_key() {
++                        let install_result = backend.install_master_session_key(&msk);
++                        let installed = install_result.is_ok();
++                        mib.complete_master_session_key_install(installed);
++                        match install_result {
++                            Ok(()) => println!("OMCI enhanced security authentication: accepted"),
++                            Err(error) => println!(
++                                "OMCI enhanced security authentication: kernel key install failed: {error}"
++                            ),
++                        }
++                    }
++                    let test_results = mib.take_test_results();
++                    let attribute_value_changes = mib.take_attribute_value_changes();
++                    let requested_reboot = mib.take_pending_olt_reboot();
++                    let provisioning = mib.provisioning_snapshot();
++                    backend.reconcile(&provisioning);
++                    status.record_provisioning(
++                        provisioning,
++                        mib.data_path_graph(),
++                        backend.status(),
++                    );
++                    if request.action != ACTION_TEST && request.action != ACTION_REBOOT {
++                        cache_insert(&mut cache, received.bytes, &response);
++                    }
++                    (
++                        response,
++                        false,
++                        test_results,
++                        attribute_value_changes,
++                        requested_reboot,
++                    )
+                 }
+-                let attribute_value_changes = mib.take_attribute_value_changes();
+-                let provisioning = mib.provisioning_snapshot();
+-                backend.reconcile(&provisioning);
+-                status.record_provisioning(provisioning, mib.data_path_graph(), backend.status());
+-                cache_insert(&mut cache, received.bytes, &response);
+-                (response, false, attribute_value_changes)
+-            }
+-        };
++            };
+ 
+         if let Err(error) = socket.send(response.as_bytes()) {
+             status.record_transport_error(&error.to_string());
+             if line_is_down(&error) {
+                 cache.clear();
++                olt_reboot_due = None;
+                 continue;
+             }
+             return Err(error);
+         }
+         let result = response.result();
+         status.record_tx(&request, result, retransmission);
++        if should_log_omci_hex(log_omci_hex, request.class_id, request.action, result) {
++            println!(
++                "OMCI HEX RX class={} entity=0x{:04x} act=0x{:02x} mask=0x{:04x} raw={}",
++                request.class_id,
++                request.entity_id,
++                request.action,
++                request.attribute_mask,
++                format_hex(received.bytes)
++            );
++            println!(
++                "OMCI HEX TX class={} entity=0x{:04x} act=0x{:02x} res={:?} raw={}",
++                request.class_id,
++                request.entity_id,
++                request.action,
++                result,
++                format_hex(response.as_bytes())
++            );
++        }
++        if requested_reboot && olt_reboot_due.is_none() {
++            olt_reboot_due = Some(Instant::now() + OLT_REBOOT_DELAY);
++        }
++
++        for test_result in test_results {
++            let notification = Response::test_result(
++                test_result.encoding,
++                test_result.tci,
++                test_result.class_id,
++                test_result.entity_id,
++                &test_result.body,
++            )
++            .expect("OMCI TestResult fits the negotiated OMCI PDU");
++            if let Err(error) = socket.send(notification.as_bytes()) {
++                status.record_transport_error(&error.to_string());
++                if line_is_down(&error) {
++                    break;
++                }
++                return Err(error);
++            }
++            if log_omci_hex != OmciHexLogMode::Off {
++                println!(
++                    "OMCI HEX TEST_RESULT class={} entity=0x{:04x} raw={}",
++                    test_result.class_id,
++                    test_result.entity_id,
++                    format_hex(notification.as_bytes())
++                );
++            }
++        }
+ 
+         for change in attribute_value_changes {
+             let notification = Response::attribute_value_change(
++                request.encoding,
+                 0,
+                 change.class_id,
+                 change.entity_id,
+                 change.attribute_mask,
+                 &change.value,
+             )
+-            .expect("MIB attribute value change fits a baseline OMCI PDU");
++            .expect("MIB attribute value change fits the negotiated OMCI PDU");
+             if let Err(error) = socket.send(notification.as_bytes()) {
+                 status.record_transport_error(&error.to_string());
+                 if line_is_down(&error) {
+@@ -219,6 +422,33 @@ pub fn run_agent(
+                 }
+                 return Err(error);
+             }
++            if log_omci_hex != OmciHexLogMode::Off {
++                println!(
++                    "OMCI HEX AVC class={} entity=0x{:04x} mask=0x{:04x} raw={}",
++                    change.class_id,
++                    change.entity_id,
++                    change.attribute_mask,
++                    format_hex(notification.as_bytes())
++                );
++            }
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn olt_reboot_guard_allows_up_to_limit_and_resets_after_window() {
++        let mut guard = OltRebootGuard::default();
++        let t0 = Instant::now();
++        assert!(guard.allow(t0));
++        assert!(guard.allow(t0 + Duration::from_secs(60)));
++        assert!(guard.allow(t0 + Duration::from_secs(120)));
++        /* Fourth request inside the 10-minute window must be suppressed. */
++        assert!(!guard.allow(t0 + Duration::from_secs(180)));
++        /* Once the window expires, the counter resets cleanly. */
++        assert!(guard.allow(t0 + OLT_REBOOT_WINDOW));
++    }
++}
+diff --git a/airoha-pon-daemons/src/src/omci/protocol.rs b/airoha-pon-daemons/src/src/omci/protocol.rs
+index 43abe30..05cc17a 100644
+--- a/airoha-pon-daemons/src/src/omci/protocol.rs
++++ b/airoha-pon-daemons/src/src/omci/protocol.rs
+@@ -35,7 +35,10 @@ pub const ACTION_MIB_UPLOAD: u8 = 0x0d;
+ pub const ACTION_MIB_UPLOAD_NEXT: u8 = 0x0e;
+ pub const ACTION_MIB_RESET: u8 = 0x0f;
+ pub const ACTION_SYNCHRONIZE_TIME: u8 = 0x18;
++pub const ACTION_REBOOT: u8 = 0x19;
++pub const ACTION_TEST: u8 = 0x12;
+ pub const ACTION_GET_NEXT: u8 = 0x1a;
++pub const ACTION_TEST_RESULT: u8 = 0x1b;
+ pub const ACTION_GET_CURRENT_DATA: u8 = 0x1c;
+ pub const ACTION_SET_TABLE: u8 = 0x1d;
+ pub const ACTION_ATTRIBUTE_VALUE_CHANGE: u8 = 0x11;
+@@ -180,29 +183,98 @@ impl<'a> Request<'a> {
+ 
+ impl Response {
+     pub fn attribute_value_change(
++        encoding: Encoding,
+         tci: u16,
+         class_id: u16,
+         entity_id: u16,
+         attribute_mask: u16,
+         values: &[u8],
+     ) -> Result<Self, &'static str> {
+-        if values.len() > 30 {
+-            return Err("AVC values exceed baseline capacity");
++        match encoding {
++            Encoding::Baseline => {
++                if values.len() > 30 {
++                    return Err("AVC values exceed baseline capacity");
++                }
++                let mut bytes = vec![0u8; BASELINE_LEN];
++                bytes[0..2].copy_from_slice(&tci.to_be_bytes());
++                bytes[2] = ACTION_ATTRIBUTE_VALUE_CHANGE;
++                bytes[3] = DEVICE_ID_BASELINE;
++                bytes[4..6].copy_from_slice(&class_id.to_be_bytes());
++                bytes[6..8].copy_from_slice(&entity_id.to_be_bytes());
++                bytes[8..10].copy_from_slice(&attribute_mask.to_be_bytes());
++                bytes[10..10 + values.len()].copy_from_slice(values);
++                /* Autonomous baseline messages use the same 0x0028 trailer as responses. */
++                bytes[42..44].copy_from_slice(&0x0028u16.to_be_bytes());
++                Ok(Self {
++                    bytes,
++                    result: None,
++                })
++            }
++            Encoding::Extended => {
++                let content_len = 2 + values.len();
++                if EXTENDED_HEADER_LEN + content_len > EXTENDED_MAX_PDU_LEN {
++                    return Err("AVC values exceed extended capacity");
++                }
++                let mut bytes = Writer::with_capacity(EXTENDED_HEADER_LEN + content_len);
++                bytes.be16(tci);
++                bytes.u8(ACTION_ATTRIBUTE_VALUE_CHANGE);
++                bytes.u8(DEVICE_ID_EXTENDED);
++                bytes.be16(class_id);
++                bytes.be16(entity_id);
++                bytes.be16(content_len as u16);
++                bytes.be16(attribute_mask);
++                bytes.bytes(values);
++                Ok(Self {
++                    bytes: bytes.into_vec(),
++                    result: None,
++                })
++            }
++        }
++    }
++
++    pub fn test_result(
++        encoding: Encoding,
++        tci: u16,
++        class_id: u16,
++        entity_id: u16,
++        body: &[u8],
++    ) -> Result<Self, &'static str> {
++        match encoding {
++            Encoding::Baseline => {
++                if body.len() > 32 {
++                    return Err("TestResult body exceeds baseline capacity");
++                }
++                let mut bytes = vec![0u8; BASELINE_LEN];
++                bytes[0..2].copy_from_slice(&tci.to_be_bytes());
++                bytes[2] = ACTION_TEST_RESULT;
++                bytes[3] = DEVICE_ID_BASELINE;
++                bytes[4..6].copy_from_slice(&class_id.to_be_bytes());
++                bytes[6..8].copy_from_slice(&entity_id.to_be_bytes());
++                bytes[8..8 + body.len()].copy_from_slice(body);
++                bytes[42..44].copy_from_slice(&0x0028u16.to_be_bytes());
++                Ok(Self {
++                    bytes,
++                    result: None,
++                })
++            }
++            Encoding::Extended => {
++                if EXTENDED_HEADER_LEN + body.len() > EXTENDED_MAX_PDU_LEN {
++                    return Err("TestResult body exceeds extended capacity");
++                }
++                let mut bytes = Writer::with_capacity(EXTENDED_HEADER_LEN + body.len());
++                bytes.be16(tci);
++                bytes.u8(ACTION_TEST_RESULT);
++                bytes.u8(DEVICE_ID_EXTENDED);
++                bytes.be16(class_id);
++                bytes.be16(entity_id);
++                bytes.be16(body.len() as u16);
++                bytes.bytes(body);
++                Ok(Self {
++                    bytes: bytes.into_vec(),
++                    result: None,
++                })
++            }
+         }
+-        let mut bytes = vec![0u8; BASELINE_LEN];
+-        bytes[0..2].copy_from_slice(&tci.to_be_bytes());
+-        bytes[2] = ACTION_ATTRIBUTE_VALUE_CHANGE;
+-        bytes[3] = DEVICE_ID_BASELINE;
+-        bytes[4..6].copy_from_slice(&class_id.to_be_bytes());
+-        bytes[6..8].copy_from_slice(&entity_id.to_be_bytes());
+-        bytes[8..10].copy_from_slice(&attribute_mask.to_be_bytes());
+-        bytes[10..10 + values.len()].copy_from_slice(values);
+-        /* Autonomous baseline messages use the same 0x0028 trailer as responses. */
+-        bytes[42..44].copy_from_slice(&0x0028u16.to_be_bytes());
+-        Ok(Self {
+-            bytes,
+-            result: None,
+-        })
+     }
+ 
+     pub fn new(request: &Request<'_>, result: u8) -> Self {
+@@ -469,4 +541,39 @@ mod tests {
+             &[RESULT_SUCCESS, 0x80, 0x00, 0, 0, 0, 0, 0xaa, 0xbb]
+         );
+     }
++
++    #[test]
++    fn extended_test_request_response_and_notifications_encode_wire_format() {
++        /* Live Huawei OLT frame: Extended Test ANI-G(263):0x8001 payload=0x07 */
++        let frame = [
++            0x91, 0x7c, 0x52, 0x0b, 0x01, 0x07, 0x80, 0x01, 0x00, 0x01, 0x07,
++        ];
++        let request = Request::parse(&frame).unwrap();
++        assert_eq!(request.encoding, Encoding::Extended);
++        assert_eq!(request.tci, 0x917c);
++        assert_eq!(request.action, ACTION_TEST);
++        assert_eq!(request.class_id, 263);
++        assert_eq!(request.entity_id, 0x8001);
++        assert_eq!(request.payload, &[0x07]);
++
++        let resp = Response::new(&request, RESULT_SUCCESS);
++        assert_eq!(
++            resp.as_bytes(),
++            &[0x91, 0x7c, 0x32, 0x0b, 0x01, 0x07, 0x80, 0x01, 0x00, 0x01, 0x00]
++        );
++
++        let tr = Response::test_result(Encoding::Extended, 0x917c, 263, 0x8001, &[0x01, 0x00, 0xa5])
++            .unwrap();
++        assert_eq!(
++            tr.as_bytes(),
++            &[0x91, 0x7c, 0x1b, 0x0b, 0x01, 0x07, 0x80, 0x01, 0x00, 0x03, 0x01, 0x00, 0xa5]
++        );
++
++        let avc = Response::attribute_value_change(Encoding::Extended, 0, 332, 0, 0x0080, &[2])
++            .unwrap();
++        assert_eq!(
++            avc.as_bytes(),
++            &[0x00, 0x00, 0x11, 0x0b, 0x01, 0x4c, 0x00, 0x00, 0x00, 0x03, 0x00, 0x80, 0x02]
++        );
++    }
+ }
+diff --git a/airoha-pon-daemons/src/src/omci/schema.rs b/airoha-pon-daemons/src/src/omci/schema.rs
+index 24a5b8b..8cb184f 100644
+--- a/airoha-pon-daemons/src/src/omci/schema.rs
++++ b/airoha-pon-daemons/src/src/omci/schema.rs
+@@ -5,7 +5,8 @@
+ use super::protocol::{
+     ACTION_CREATE, ACTION_DELETE, ACTION_GET, ACTION_GET_ALL_ALARMS, ACTION_GET_ALL_ALARMS_NEXT,
+     ACTION_GET_CURRENT_DATA, ACTION_GET_NEXT, ACTION_MIB_RESET, ACTION_MIB_UPLOAD,
+-    ACTION_MIB_UPLOAD_NEXT, ACTION_SET, ACTION_SET_TABLE, ACTION_SYNCHRONIZE_TIME,
++    ACTION_MIB_UPLOAD_NEXT, ACTION_REBOOT, ACTION_SET, ACTION_SET_TABLE, ACTION_SYNCHRONIZE_TIME,
++    ACTION_TEST,
+ };
+ 
+ pub const CLASS_ONU_DATA: u16 = 2;
+@@ -54,10 +55,12 @@ pub const CLASS_ETHERNET_FRAME_EXTENDED_PM: u16 = 334;
+ pub const CLASS_GEM_PORT_CTP_PM_HISTORY_DATA: u16 = 341;
+ pub const CLASS_XGPON_TC_PM_HISTORY_DATA: u16 = 344;
+ pub const CLASS_XGPON_DS_MGMT_PM_HISTORY_DATA: u16 = 345;
++pub const CLASS_XGPON_US_MGMT_PM_HISTORY_DATA: u16 = 346;
+ pub const CLASS_VENDOR_350: u16 = 350;
+ pub const CLASS_VENDOR_351: u16 = 351;
+ pub const CLASS_VENDOR_373: u16 = 373;
+ pub const CLASS_ETHERNET_FRAME_EXTENDED_PM_64BIT: u16 = 425;
++pub const CLASS_ETHERNET_FRAME_EXTENDED_PM_64BIT_426: u16 = 426;
+ pub const CLASS_ENHANCED_FEC_PM_HISTORY_DATA: u16 = 453;
+ pub const CLASS_VENDOR_65330: u16 = 0xff32;
+ pub const CLASS_VENDOR_65346: u16 = 0xff42;
+@@ -198,6 +201,7 @@ const ACTIONS_PM: u32 = ACTIONS_OLT_RW | action_bit(ACTION_GET_CURRENT_DATA);
+ const UNUSED_U16: &[u8] = &[0xff, 0xff];
+ const DEFAULT_TPID: &[u8] = &[0x81, 0x00];
+ const SECURITY_KEY_LENGTH: &[u8] = &[0, 128];
++const UNDEFINED_MSK_NAME: &[u8] = &[0xff; 16];
+ 
+ const ONU_DATA_ATTRIBUTES: &[AttributeDefinition] = &[AttributeDefinition::read_write(1, 1)];
+ 
+@@ -434,9 +438,9 @@ const GEM_PORT_ATTRIBUTES: &[AttributeDefinition] = &[
+     AttributeDefinition::read_write(2, 2).required(2),
+     AttributeDefinition::read_write(3, 1).required(4),
+     AttributeDefinition::read_write(4, 2).required(5),
+-    AttributeDefinition::read_write(5, 2).required(7),
++    AttributeDefinition::read_write(5, 2).optional(7),
+     AttributeDefinition::read_only(6, 1),
+-    AttributeDefinition::read_write(7, 2).required(9),
++    AttributeDefinition::read_write(7, 2).optional(9),
+     AttributeDefinition::read_only(8, 1),
+     AttributeDefinition::read_write(9, 2).optional(11),
+     AttributeDefinition::read_write(10, 1).optional(13),
+@@ -467,7 +471,7 @@ const TRAFFIC_SCHEDULER_ATTRIBUTES: &[AttributeDefinition] = &[
+ 
+ const TRAFFIC_DESCRIPTOR_ATTRIBUTES: &[AttributeDefinition] = &[
+     AttributeDefinition::read_write(1, 4).required(0),
+-    AttributeDefinition::read_write(2, 4).required(4),
++    AttributeDefinition::read_write(2, 4).optional(4),
+     AttributeDefinition::read_write(3, 4).optional(8),
+     AttributeDefinition::read_write(4, 4).optional(12),
+     AttributeDefinition::read_write(5, 1).optional(16),
+@@ -483,7 +487,7 @@ const MULTICAST_GEM_ATTRIBUTES: &[AttributeDefinition] = &[
+     AttributeDefinition::read_write(4, 2).required(5),
+     AttributeDefinition::read_only(5, 1),
+     AttributeDefinition::read_only(6, 1),
+-    AttributeDefinition::read_write(7, 2).required(7),
++    AttributeDefinition::read_write(7, 2).optional(7),
+     AttributeDefinition::read_write(8, 1).optional(9),
+     AttributeDefinition::read_write_table(9, 12),
+ ];
+@@ -546,8 +550,8 @@ const ENHANCED_SECURITY_ATTRIBUTES: &[AttributeDefinition] = &[
+     AttributeDefinition::read_only_table(6, 16),
+     AttributeDefinition::read_write_table(7, 17),
+     AttributeDefinition::read_write(8, 1),
+-    AttributeDefinition::read_only(9, 1),
+-    AttributeDefinition::read_only(10, 16),
++    AttributeDefinition::read_only(9, 1).with_default(&[1]),
++    AttributeDefinition::read_only(10, 16).with_default(UNDEFINED_MSK_NAME),
+     AttributeDefinition::read_write_table(11, 18),
+     AttributeDefinition::read_only(12, 2).with_default(SECURITY_KEY_LENGTH),
+ ];
+@@ -721,6 +725,25 @@ const XGPON_DS_MGMT_PM_ATTRIBUTES: &[AttributeDefinition] = &[
+     AttributeDefinition::read_only(16, 4).runtime_only(),
+ ];
+ 
++/* ITU-T G.988 §9.2.4 XG-PON upstream management PM history data (ME 346). */
++const XGPON_US_MGMT_PM_ATTRIBUTES: &[AttributeDefinition] = &[
++    AttributeDefinition::read_only(1, 1),
++    AttributeDefinition::read_write(2, 2).required(0),
++    AttributeDefinition::read_only(3, 4).runtime_only(),
++    AttributeDefinition::read_only(4, 4).runtime_only(),
++    AttributeDefinition::read_only(5, 4).runtime_only(),
++    AttributeDefinition::read_only(6, 4).runtime_only(),
++    AttributeDefinition::read_only(7, 4).runtime_only(),
++];
++
++/* ZTE Combo OLTs query vendor class 247 singleton 0 (e.g. mask 0x2000 = attr 3) via GET. */
++const VENDOR_247_ATTRIBUTES: &[AttributeDefinition] = &[
++    AttributeDefinition::read_only(1, 2).runtime_only(),
++    AttributeDefinition::read_only(2, 2).runtime_only(),
++    AttributeDefinition::read_only(3, 2).runtime_only(),
++    AttributeDefinition::read_only(4, 2).runtime_only(),
++];
++
+ /* Huawei OLTs query and configure vendor class 350 (ONT Image Mode) singleton 0 via GET/SET. */
+ const VENDOR_350_ATTRIBUTES: &[AttributeDefinition] = &[
+     AttributeDefinition::read_write(1, 1).runtime_only(),
+@@ -950,13 +973,16 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
+         name: "Vendor class 247",
+         origin: ManagedEntityOrigin::Onu,
+         actions: ACTIONS_GET,
+-        attributes: &[],
++        attributes: VENDOR_247_ATTRIBUTES,
+     },
+     ManagedEntityDefinition {
+         class_id: CLASS_ONU_G,
+         name: "ONU-G",
+         origin: ManagedEntityOrigin::Onu,
+-        actions: ACTIONS_ONU_RW | action_bit(ACTION_SYNCHRONIZE_TIME),
++        actions: ACTIONS_ONU_RW
++            | action_bit(ACTION_SYNCHRONIZE_TIME)
++            | action_bit(ACTION_REBOOT)
++            | action_bit(ACTION_TEST),
+         attributes: ONU_G_ATTRIBUTES,
+     },
+     ManagedEntityDefinition {
+@@ -977,7 +1003,7 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
+         class_id: CLASS_ANI_G,
+         name: "ANI-G",
+         origin: ManagedEntityOrigin::Onu,
+-        actions: ACTIONS_ONU_RW,
++        actions: ACTIONS_ONU_RW | action_bit(ACTION_TEST),
+         attributes: ANI_G_ATTRIBUTES,
+     },
+     ManagedEntityDefinition {
+@@ -1148,6 +1174,13 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
+         actions: ACTIONS_PM,
+         attributes: XGPON_DS_MGMT_PM_ATTRIBUTES,
+     },
++    ManagedEntityDefinition {
++        class_id: CLASS_XGPON_US_MGMT_PM_HISTORY_DATA,
++        name: "XG-PON upstream management PM history data",
++        origin: ManagedEntityOrigin::Olt,
++        actions: ACTIONS_PM,
++        attributes: XGPON_US_MGMT_PM_ATTRIBUTES,
++    },
+     ManagedEntityDefinition {
+         class_id: CLASS_VENDOR_350,
+         name: "Vendor class 350",
+@@ -1176,6 +1209,13 @@ pub static MANAGED_ENTITIES: &[ManagedEntityDefinition] = &[
+         actions: ACTIONS_PM,
+         attributes: ETHERNET_FRAME_EXTENDED_PM_64BIT_ATTRIBUTES,
+     },
++    ManagedEntityDefinition {
++        class_id: CLASS_ETHERNET_FRAME_EXTENDED_PM_64BIT_426,
++        name: "Ethernet frame extended PM 64-Bit (426)",
++        origin: ManagedEntityOrigin::Olt,
++        actions: ACTIONS_PM,
++        attributes: ETHERNET_FRAME_EXTENDED_PM_64BIT_ATTRIBUTES,
++    },
+     ManagedEntityDefinition {
+         class_id: CLASS_ENHANCED_FEC_PM_HISTORY_DATA,
+         name: "Enhanced FEC PM history data",
+diff --git a/airoha-pon-daemons/src/src/omci/security.rs b/airoha-pon-daemons/src/src/omci/security.rs
+index 2927694..ee4b580 100644
+--- a/airoha-pon-daemons/src/src/omci/security.rs
++++ b/airoha-pon-daemons/src/src/omci/security.rs
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+-//! OMCI authentication and message integrity calculations.
++//! OMCI authentication and message integrity calculations (ITU-T G.987.3 / G.988 §9.13.11).
+ 
+ use std::fs::File;
+ use std::io::{self, Read};
+@@ -8,23 +8,193 @@ use std::io::{self, Read};
+ use aes::Aes128;
+ use cmac::{Cmac, Mac};
+ 
+-/* Class 332 authentication uses this fixed AES-CMAC-128 key. */
+-const ENHANCED_PSK: [u8; 16] = [
++/* Legacy lab fallback PSK retained only as last-resort Step 2 verification candidate. */
++pub const LEGACY_FIXED_PSK: [u8; 16] = [
+     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x00,
+ ];
+ 
+-/* The MSK name derivation appends this fixed peer identity. */
++/* The MSK name derivation appends this fixed peer identity (ITU-T G.988 §9.13.11). */
+ const MSK_NAME_IDENTITY: [u8; 16] = [
+     0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93, 0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93,
+ ];
+ 
+-fn aes_cmac(message: &[u8]) -> [u8; 16] {
+-    let mut cmac = <Cmac<Aes128> as Mac>::new_from_slice(&ENHANCED_PSK)
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum EnhancedCrypto {
++    AesCmac128 = 1,
++    HmacSha256 = 2,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum ChallengeRowMode {
++    Itu16,
++    Zte17,
++}
++
++pub fn psk_from_serial(serial: &[u8; 8]) -> [u8; 16] {
++    let mut psk = [0u8; 16];
++    psk[..8].copy_from_slice(serial);
++    psk[8..].copy_from_slice(serial);
++    psk
++}
++
++pub fn parse_olt_crypto_caps(attr1: &[u8]) -> u8 {
++    /*
++     * ITU-T G.988 §9.13.11: 16-byte big-endian capability bitmap in attr1[15]:
++     *   bit 1 (0x01) = AES-CMAC-128
++     *   bit 2 (0x02) = HMAC-SHA-256
++     *   bit 3 (0x04) = HMAC-SHA-512
++     */
++    if let Some(&last) = attr1.get(15) {
++        if last != 0 {
++            return last;
++        }
++    }
++    if let Some(&first) = attr1.first() {
++        if (first & 0x07) != 0 {
++            return first & 0x07;
++        }
++        let mut cap = 0u8;
++        if (first & 0x80) != 0 {
++            cap |= 0x01;
++        }
++        if (first & 0x40) != 0 {
++            cap |= 0x02;
++        }
++        if (first & 0x20) != 0 {
++            cap |= 0x04;
++        }
++        return cap;
++    }
++    0
++}
++
++pub fn select_crypto_and_mode(
++    attr1: &[u8],
++    olt_vendor_id: &str,
++) -> (ChallengeRowMode, EnhancedCrypto) {
++    let cap = parse_olt_crypto_caps(attr1);
++    if (cap & 0x02) != 0 && ((cap & 0x01) == 0 || olt_vendor_id.eq_ignore_ascii_case("HWTC")) {
++        return (ChallengeRowMode::Itu16, EnhancedCrypto::HmacSha256);
++    }
++    if olt_vendor_id.eq_ignore_ascii_case("ZTEG") {
++        return (ChallengeRowMode::Zte17, EnhancedCrypto::AesCmac128);
++    }
++    (ChallengeRowMode::Itu16, EnhancedCrypto::AesCmac128)
++}
++
++fn aes_cmac(psk: &[u8; 16], message: &[u8]) -> [u8; 16] {
++    let mut cmac = <Cmac<Aes128> as Mac>::new_from_slice(psk)
+         .expect("AES-CMAC-128 accepts a 16-byte key");
+     cmac.update(message);
+     cmac.finalize().into_bytes().into()
+ }
+ 
++/* Pure-Rust FIPS 180-4 SHA-256 so HMAC-SHA-256 requires no extra crate dependency. */
++fn sha256(message: &[u8]) -> [u8; 32] {
++    const K: [u32; 64] = [
++        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
++        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
++        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
++        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
++        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
++        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
++        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
++        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
++        0xc67178f2,
++    ];
++    let mut h: [u32; 8] = [
++        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
++        0x5be0cd19,
++    ];
++
++    let bit_len = (message.len() as u64).wrapping_mul(8);
++    let mut padded = Vec::with_capacity(((message.len() + 9 + 63) / 64) * 64);
++    padded.extend_from_slice(message);
++    padded.push(0x80);
++    while (padded.len() % 64) != 56 {
++        padded.push(0);
++    }
++    padded.extend_from_slice(&bit_len.to_be_bytes());
++
++    let mut w = [0u32; 64];
++    for chunk in padded.chunks_exact(64) {
++        for (i, word) in chunk.chunks_exact(4).enumerate() {
++            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
++        }
++        for i in 16..64 {
++            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
++            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16]
++                .wrapping_add(s0)
++                .wrapping_add(w[i - 7])
++                .wrapping_add(s1);
++        }
++
++        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
++        for i in 0..64 {
++            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
++            let ch = (e & f) ^ ((!e) & g);
++            let temp1 = hh
++                .wrapping_add(s1)
++                .wrapping_add(ch)
++                .wrapping_add(K[i])
++                .wrapping_add(w[i]);
++            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
++            let maj = (a & b) ^ (a & c) ^ (b & c);
++            let temp2 = s0.wrapping_add(maj);
++
++            hh = g;
++            g = f;
++            f = e;
++            e = d.wrapping_add(temp1);
++            d = c;
++            c = b;
++            b = a;
++            a = temp1.wrapping_add(temp2);
++        }
++
++        h[0] = h[0].wrapping_add(a);
++        h[1] = h[1].wrapping_add(b);
++        h[2] = h[2].wrapping_add(c);
++        h[3] = h[3].wrapping_add(d);
++        h[4] = h[4].wrapping_add(e);
++        h[5] = h[5].wrapping_add(f);
++        h[6] = h[6].wrapping_add(g);
++        h[7] = h[7].wrapping_add(hh);
++    }
++
++    let mut out = [0u8; 32];
++    for (i, word) in h.iter().enumerate() {
++        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
++    }
++    out
++}
++
++fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
++    let mut k_block = [0u8; 64];
++    if key.len() > 64 {
++        let hashed = sha256(key);
++        k_block[..32].copy_from_slice(&hashed);
++    } else {
++        k_block[..key.len()].copy_from_slice(key);
++    }
++
++    let mut inner = Vec::with_capacity(64 + message.len());
++    for byte in k_block {
++        inner.push(byte ^ 0x36);
++    }
++    inner.extend_from_slice(message);
++    let inner_hash = sha256(&inner);
++
++    let mut outer = [0u8; 96];
++    for (index, byte) in k_block.into_iter().enumerate() {
++        outer[index] = byte ^ 0x5c;
++    }
++    outer[64..].copy_from_slice(&inner_hash);
++    sha256(&outer)
++}
++
+ pub fn fill_random(bytes: &mut [u8]) -> io::Result<()> {
+     File::open("/dev/urandom")?.read_exact(bytes)
+ }
+@@ -32,67 +202,115 @@ pub fn fill_random(bytes: &mut [u8]) -> io::Result<()> {
+ pub fn onu_random_challenge(olt_challenge: &[u8; 16], random: &[u8; 16]) -> [u8; 16] {
+     let mut challenge = [0u8; 16];
+     for index in 0..challenge.len() {
+-        /* Challenge bytes use modulo-256 addition. */
+-        challenge[index] = olt_challenge[index].wrapping_add(random[index]);
++        /* Challenge bytes use modulo-256 addition and avoid zero bytes. */
++        let sum = olt_challenge[index].wrapping_add(random[index]);
++        challenge[index] = if sum == 0 { 1 } else { sum };
+     }
+     challenge
+ }
+ 
+ pub fn authentication_result(
+-    olt_challenges: &[[u8; 16]],
++    psk: &[u8; 16],
++    crypto: EnhancedCrypto,
++    olt_challenges: &[&[u8]],
+     onu_challenges: &[[u8; 16]],
+     identity: &[u8; 8],
+     olt_first: bool,
+-) -> Option<[u8; 16]> {
+-    if olt_challenges.is_empty() || olt_challenges.len() != onu_challenges.len() {
++) -> Option<Vec<u8>> {
++    if olt_challenges.is_empty() || onu_challenges.is_empty() {
+         return None;
+     }
+ 
+     /*
+-     * Class 332 produces one 128-bit authentication result. The direction
+-     * selects challenge concatenation order: OLT|ONU for the ONU result and
+-     * ONU|OLT for OLT verification. Selected crypto 1 is AES-CMAC-128.
++     * Class 332 produces a 128-bit (AES-CMAC-128) or 256-bit (HMAC-SHA-256)
++     * authentication result. Direction selects challenge concatenation order:
++     * OLT|ONU for the ONU result and ONU|OLT for OLT verification.
+      */
+-    let mut message = Vec::with_capacity(1 + olt_challenges.len() * 32 + identity.len());
+-    message.push(1);
++    let olt_bytes: usize = olt_challenges.iter().map(|row| row.len()).sum();
++    let mut message = Vec::with_capacity(1 + olt_bytes + onu_challenges.len() * 16 + identity.len());
++    message.push(crypto as u8);
+     if olt_first {
+-        append_challenges(&mut message, olt_challenges);
++        append_slices(&mut message, olt_challenges);
+         append_challenges(&mut message, onu_challenges);
+     } else {
+         append_challenges(&mut message, onu_challenges);
+-        append_challenges(&mut message, olt_challenges);
++        append_slices(&mut message, olt_challenges);
+     }
+     message.extend_from_slice(identity);
+-    Some(aes_cmac(&message))
++
++    match crypto {
++        EnhancedCrypto::AesCmac128 => Some(aes_cmac(psk, &message).to_vec()),
++        EnhancedCrypto::HmacSha256 => Some(hmac_sha256(psk, &message).to_vec()),
++    }
+ }
+ 
+ pub fn master_session_key(
+-    olt_challenges: &[[u8; 16]],
++    psk: &[u8; 16],
++    crypto: EnhancedCrypto,
++    olt_challenges: &[&[u8]],
+     onu_challenges: &[[u8; 16]],
+ ) -> Option<[u8; 16]> {
+-    session_value(olt_challenges, onu_challenges, &[])
++    /* ITU-T G.987.3 §15.3.2 / G.988 §9.13.11: MSK = PRF(PSK, OLT_chal || ONU_chal)[0..16] */
++    session_value(psk, crypto, olt_challenges, onu_challenges, true, &[])
+ }
+ 
+ pub fn master_session_key_name(
+-    olt_challenges: &[[u8; 16]],
++    psk: &[u8; 16],
++    crypto: EnhancedCrypto,
++    olt_challenges: &[&[u8]],
+     onu_challenges: &[[u8; 16]],
+ ) -> Option<[u8; 16]> {
+-    session_value(olt_challenges, onu_challenges, &MSK_NAME_IDENTITY)
++    /*
++     * ITU-T G.988 §9.13.11:
++     * MasterSessionKeyName = PRF(PSK, ONU_chal || OLT_chal || 0x31415926...)[0..16]
++     */
++    session_value(
++        psk,
++        crypto,
++        olt_challenges,
++        onu_challenges,
++        false,
++        &MSK_NAME_IDENTITY,
++    )
+ }
+ 
+ fn session_value(
+-    olt_challenges: &[[u8; 16]],
++    psk: &[u8; 16],
++    crypto: EnhancedCrypto,
++    olt_challenges: &[&[u8]],
+     onu_challenges: &[[u8; 16]],
++    olt_first: bool,
+     identity: &[u8],
+ ) -> Option<[u8; 16]> {
+-    if olt_challenges.is_empty() || olt_challenges.len() != onu_challenges.len() {
++    if olt_challenges.is_empty() || onu_challenges.is_empty() {
+         return None;
+     }
+-    let mut message = Vec::with_capacity(olt_challenges.len() * 32 + identity.len());
+-    append_challenges(&mut message, olt_challenges);
+-    append_challenges(&mut message, onu_challenges);
++    let olt_bytes: usize = olt_challenges.iter().map(|row| row.len()).sum();
++    let mut message = Vec::with_capacity(olt_bytes + onu_challenges.len() * 16 + identity.len());
++    if olt_first {
++        append_slices(&mut message, olt_challenges);
++        append_challenges(&mut message, onu_challenges);
++    } else {
++        append_challenges(&mut message, onu_challenges);
++        append_slices(&mut message, olt_challenges);
++    }
+     message.extend_from_slice(identity);
+-    Some(aes_cmac(&message))
++
++    match crypto {
++        EnhancedCrypto::AesCmac128 => Some(aes_cmac(psk, &message)),
++        EnhancedCrypto::HmacSha256 => {
++            let digest = hmac_sha256(psk, &message);
++            let mut out = [0u8; 16];
++            out.copy_from_slice(&digest[..16]);
++            Some(out)
++        }
++    }
++}
++
++fn append_slices(output: &mut Vec<u8>, slices: &[&[u8]]) {
++    for slice in slices {
++        output.extend_from_slice(slice);
++    }
+ }
+ 
+ fn append_challenges(output: &mut Vec<u8>, challenges: &[[u8; 16]]) {
+@@ -123,8 +341,165 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn sha256_and_hmac_match_rfc_vectors() {
++        /* FIPS 180-4 SHA-256("abc") */
++        assert_eq!(
++            sha256(b"abc"),
++            [
++                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
++                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
++                0xf2, 0x00, 0x15, 0xad,
++            ]
++        );
++        /* RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?" */
++        assert_eq!(
++            hmac_sha256(b"Jefe", b"what do ya want for nothing?"),
++            [
++                0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
++                0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
++                0x64, 0xec, 0x38, 0x43,
++            ]
++        );
++    }
++
+     #[test]
+     fn challenge_addition_wraps_per_byte() {
+         assert_eq!(onu_random_challenge(&[0xff; 16], &[2; 16]), [1; 16]);
++        /* Zero sum is mapped to 1 so challenge bytes are never zero. */
++        assert_eq!(onu_random_challenge(&[0xff; 16], &[1; 16]), [1; 16]);
++    }
++
++    #[test]
++    fn psk_duplicates_eight_byte_serial_number() {
++        let serial = [0x54, 0x45, 0x53, 0x54, 0x11, 0x22, 0x33, 0x44];
++        assert_eq!(
++            psk_from_serial(&serial),
++            [
++                0x54, 0x45, 0x53, 0x54, 0x11, 0x22, 0x33, 0x44, 0x54, 0x45, 0x53, 0x54, 0x11, 0x22,
++                0x33, 0x44,
++            ]
++        );
++    }
++
++    #[test]
++    fn msk_name_concatenates_onu_before_olt_per_g988() {
++        let serial = [0x54, 0x45, 0x53, 0x54, 0x11, 0x22, 0x33, 0x44];
++        let psk = psk_from_serial(&serial);
++        let olt = [0x11u8; 16];
++        let onu = [0x22u8; 16];
++
++        let mut expected_input = Vec::new();
++        expected_input.extend_from_slice(&onu);
++        expected_input.extend_from_slice(&olt);
++        expected_input.extend_from_slice(&MSK_NAME_IDENTITY);
++        let expected = aes_cmac(&psk, &expected_input);
++
++        let actual = master_session_key_name(
++            &psk,
++            EnhancedCrypto::AesCmac128,
++            &[olt.as_slice()],
++            &[onu],
++        )
++        .unwrap();
++        assert_eq!(actual, expected);
++
++        let mut wrong_order = Vec::new();
++        wrong_order.extend_from_slice(&olt);
++        wrong_order.extend_from_slice(&onu);
++        wrong_order.extend_from_slice(&MSK_NAME_IDENTITY);
++        assert_ne!(actual, aes_cmac(&psk, &wrong_order));
++    }
++
++    #[test]
++    fn crypto_selection_respects_olt_capabilities_and_vendor() {
++        let mut attr1_cmac = [0u8; 16];
++        attr1_cmac[15] = 0x01;
++        assert_eq!(
++            select_crypto_and_mode(&attr1_cmac, "HWTC"),
++            (ChallengeRowMode::Itu16, EnhancedCrypto::AesCmac128)
++        );
++        let mut attr1_both = [0u8; 16];
++        attr1_both[15] = 0x03;
++        assert_eq!(
++            select_crypto_and_mode(&attr1_both, "HWTC"),
++            (ChallengeRowMode::Itu16, EnhancedCrypto::HmacSha256)
++        );
++        assert_eq!(
++            select_crypto_and_mode(&attr1_cmac, "ZTEG"),
++            (ChallengeRowMode::Zte17, EnhancedCrypto::AesCmac128)
++        );
++    }
++
++    #[test]
++    fn golden_vectors_match_openssl_cmac_and_python_hmac_sha256() {
++        let serial = [0x54, 0x45, 0x53, 0x54, 0x11, 0x22, 0x33, 0x44]; // TEST11223344
++        let psk = psk_from_serial(&serial);
++        let olt = [0x3au8; 16];
++        let onu = [0x22u8; 16];
++
++        assert_eq!(
++            authentication_result(&psk, EnhancedCrypto::AesCmac128, &[&olt], &[onu], &[0; 8], true)
++                .unwrap(),
++            [
++                0x56, 0x71, 0x57, 0xe3, 0x21, 0x1a, 0x37, 0xaf, 0xf8, 0x12, 0xcd, 0x95, 0xc5, 0xe0,
++                0x16, 0x0f,
++            ]
++        );
++        assert_eq!(
++            authentication_result(&psk, EnhancedCrypto::AesCmac128, &[&olt], &[onu], &serial, false)
++                .unwrap(),
++            [
++                0xa0, 0x75, 0xb7, 0xdc, 0x26, 0x5a, 0x9e, 0x3b, 0x00, 0x45, 0xee, 0x59, 0xdd, 0x80,
++                0x7c, 0x4a,
++            ]
++        );
++        assert_eq!(
++            master_session_key(&psk, EnhancedCrypto::AesCmac128, &[&olt], &[onu]).unwrap(),
++            [
++                0xdc, 0x74, 0xd5, 0xb2, 0xe3, 0xde, 0xf3, 0xa5, 0x6a, 0xa3, 0xfd, 0x9b, 0x90, 0xbc,
++                0x61, 0x0b,
++            ]
++        );
++        assert_eq!(
++            master_session_key_name(&psk, EnhancedCrypto::AesCmac128, &[&olt], &[onu]).unwrap(),
++            [
++                0x3f, 0xaa, 0x52, 0x0f, 0x82, 0xdf, 0x73, 0xc8, 0x5c, 0x9c, 0xdf, 0x5e, 0x8d, 0x73,
++                0x5e, 0x1e,
++            ]
++        );
++
++        assert_eq!(
++            authentication_result(&psk, EnhancedCrypto::HmacSha256, &[&olt], &[onu], &[0; 8], true)
++                .unwrap(),
++            [
++                0x2e, 0xcf, 0x41, 0xd9, 0x0f, 0x4c, 0x0b, 0x3b, 0xf9, 0xf1, 0x50, 0x8e, 0xcf, 0xfa,
++                0xa7, 0xee, 0xe8, 0xb1, 0x41, 0x5b, 0x83, 0x77, 0xf2, 0x3d, 0x47, 0x30, 0xe5, 0x46,
++                0xd1, 0xff, 0x76, 0x2d,
++            ]
++        );
++        assert_eq!(
++            authentication_result(&psk, EnhancedCrypto::HmacSha256, &[&olt], &[onu], &serial, false)
++                .unwrap(),
++            [
++                0xdd, 0x87, 0xaa, 0xcf, 0x55, 0x68, 0x31, 0x39, 0x85, 0x01, 0x65, 0xce, 0x1d, 0x68,
++                0x68, 0x47, 0xc9, 0x35, 0xb9, 0x65, 0x4e, 0x9d, 0xeb, 0x5e, 0x90, 0xb4, 0xcc, 0x30,
++                0x5c, 0x40, 0x00, 0x59,
++            ]
++        );
++        assert_eq!(
++            master_session_key(&psk, EnhancedCrypto::HmacSha256, &[&olt], &[onu]).unwrap(),
++            [
++                0xeb, 0xd0, 0x9b, 0xfb, 0x6c, 0x38, 0xca, 0x87, 0x47, 0x7c, 0xf1, 0x05, 0x35, 0x9c,
++                0x8b, 0x3c,
++            ]
++        );
++        assert_eq!(
++            master_session_key_name(&psk, EnhancedCrypto::HmacSha256, &[&olt], &[onu]).unwrap(),
++            [
++                0xae, 0x79, 0xfb, 0x6b, 0x16, 0x45, 0x78, 0x48, 0x81, 0xa8, 0x07, 0xf7, 0x06, 0x31,
++                0x52, 0x1b,
++            ]
++        );
+     }
+ }
+diff --git a/airoha-pon-daemons/src/src/runtime.rs b/airoha-pon-daemons/src/src/runtime.rs
+index 26c6e5b..972c31d 100644
+--- a/airoha-pon-daemons/src/src/runtime.rs
++++ b/airoha-pon-daemons/src/src/runtime.rs
+@@ -58,3 +58,114 @@ fn parse_mac(value: &str) -> io::Result<[u8; 6]> {
+     }
+     Ok(mac)
+ }
++
++use std::ffi::{c_int, c_short};
++#[cfg(not(target_env = "musl"))]
++use std::ffi::c_ulong;
++use std::thread;
++use std::time::Duration;
++
++const AF_INET: c_int = 2;
++const SOCK_DGRAM: c_int = 2;
++const IFNAMSIZ: usize = 16;
++const IFF_UP: c_short = 0x1;
++
++#[cfg(target_env = "musl")]
++type IoctlRequest = c_int;
++#[cfg(not(target_env = "musl"))]
++type IoctlRequest = c_ulong;
++
++const SIOCGIFFLAGS: IoctlRequest = 0x8913;
++const SIOCSIFFLAGS: IoctlRequest = 0x8914;
++
++#[repr(C)]
++struct IfReqFlags {
++    ifr_name: [u8; IFNAMSIZ],
++    ifr_flags: c_short,
++    _pad: [u8; 22],
++}
++
++extern "C" {
++    fn socket(domain: c_int, socket_type: c_int, protocol: c_int) -> c_int;
++    fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
++    fn close(fd: c_int) -> c_int;
++}
++
++pub fn parent_interface_name(interface: &str) -> io::Result<String> {
++    let path = parent_interface_path(interface)?;
++    path.file_name()
++        .and_then(|name| name.to_str())
++        .map(ToOwned::to_owned)
++        .ok_or_else(|| {
++            io::Error::new(
++                io::ErrorKind::InvalidData,
++                format!("parent interface name for {interface} is not valid UTF-8"),
++            )
++        })
++}
++
++/// Fail-closed check of whether a network interface currently reports carrier up.
++pub fn interface_carrier_up(interface: &str) -> bool {
++    matches!(
++        read_trimmed(format!("/sys/class/net/{interface}/carrier")),
++        Ok(value) if value == "1"
++    )
++}
++
++/// Bounce the parent PON netdev (IFF_UP off -> 300ms -> IFF_UP on) to re-register the PON link
++/// without rebooting the router. Returns Ok(false) if the PON interface is already administratively down.
++pub fn reregister_pon_interface(pon_interface: &str) -> io::Result<bool> {
++    let name_bytes = pon_interface.as_bytes();
++    if name_bytes.is_empty() || name_bytes.len() >= IFNAMSIZ {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            format!("invalid interface name: {pon_interface}"),
++        ));
++    }
++
++    let fd = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
++    if fd < 0 {
++        return Err(io::Error::last_os_error());
++    }
++
++    struct FdGuard(c_int);
++    impl Drop for FdGuard {
++        fn drop(&mut self) {
++            unsafe {
++                close(self.0);
++            }
++        }
++    }
++    let _guard = FdGuard(fd);
++
++    let mut req = IfReqFlags {
++        ifr_name: [0u8; IFNAMSIZ],
++        ifr_flags: 0,
++        _pad: [0u8; 22],
++    };
++    req.ifr_name[..name_bytes.len()].copy_from_slice(name_bytes);
++
++    if unsafe { ioctl(fd, SIOCGIFFLAGS, &mut req) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if (req.ifr_flags & IFF_UP) == 0 {
++        /* Fail-closed: never re-enable a laser that was already administratively stopped. */
++        return Ok(false);
++    }
++
++    let up_flags = req.ifr_flags;
++    req.ifr_flags = up_flags & !IFF_UP;
++    if unsafe { ioctl(fd, SIOCSIFFLAGS, &mut req) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++
++    /* Leave TX laser down briefly so the OLT cleanly registers ONU absence before re-ranging. */
++    thread::sleep(Duration::from_millis(300));
++
++    req.ifr_flags = up_flags | IFF_UP;
++    if unsafe { ioctl(fd, SIOCSIFFLAGS, &mut req) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++
++    Ok(true)
++}
