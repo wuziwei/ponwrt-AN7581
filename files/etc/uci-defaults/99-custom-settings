@@ -146,10 +146,14 @@ if [ -f /etc/config/udpxy ]; then
     uci -q commit udpxy
 fi
 
-# 3. 抑制 Tailscale stderr 正常路由探针被误判为 err 刷屏
+# 3. Tailscale 默认关闭且不开机自启（保留完整核心与 LuCI 入口，已登录配置的升级设备保持原状；抑制 stderr 刷屏）
 if [ -f /etc/config/tailscale ]; then
     uci -q set tailscale.settings.log_stderr='0'
     uci -q commit tailscale
+fi
+if [ -x /etc/init.d/tailscale ] && [ ! -s /etc/tailscale/tailscaled.state ]; then
+    /etc/init.d/tailscale disable 2>/dev/null || true
+    /etc/init.d/tailscale stop 2>/dev/null || true
 fi
 
 # 3.1 默认停用空转的 ttyd 开机自启（保留软件包与 LuCI 入口，按需启用即可，节省 ~4MiB 常驻内存）
