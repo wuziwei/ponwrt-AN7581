@@ -147,10 +147,13 @@ for d in /sys/class/net/*; do
     tune_netdev "$(basename "$d")"
 done
 
-# 4. CPU performance、光猫进程 OOM 免疫及 cgroup 内存护栏
-for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-    [ -w "$g" ] && echo performance > "$g" 2>/dev/null || true
-done
+# 4. CPU 默认调频策略（若用户已在芯片状态/cpufreq 中配置则尊重用户选择）、光猫进程 OOM 免疫及 cgroup 内存护栏
+cpu_gov=$(uci -q get cpufreq.cpufreq.governor0 2>/dev/null || true)
+if [ -z "$cpu_gov" ]; then
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        [ -w "$g" ] && echo performance > "$g" 2>/dev/null || true
+    done
+fi
 for p in $(pgrep airoha-pond 2>/dev/null); do
     echo -1000 > "/proc/$p/oom_score_adj" 2>/dev/null || true
 done
