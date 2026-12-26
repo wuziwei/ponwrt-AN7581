@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# 温度遥测辅助脚本（CPU / WiFi / PON 光模块）
+# 温度遥测辅助脚本（CPU 取 cpu* 热区最高温与 Maofan 对齐 / WiFi / PON 光模块）
 # 参考自 ztb666ai/Actions-OpenWrt-AN758X
 # 输出示例：CPU: 58.7°C, WiFi: 46.0°C 48.0°C, PON: 43.4°C
 
